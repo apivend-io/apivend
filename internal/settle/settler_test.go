@@ -462,7 +462,7 @@ func (h *hangingReceipts) Record(ctx context.Context, r receipts.Receipt) error 
 	return h.Memory.Record(ctx, r)
 }
 
-// Addendum B.5: killing the settler mid-queue loses no payment and
+// Killing the settler mid-queue loses no payment and
 // double-charges nobody.
 func TestSettlerKilledMidQueue(t *testing.T) {
 	e := newEnv(t)
@@ -639,7 +639,7 @@ func TestRefusalDoesNotFailOver(t *testing.T) {
 	}
 }
 
-// Grokky's H1 (2026-11-22): the payer signs a second authorization with the
+// Outside QA's H1 (2026-11-22): the payer signs a second authorization with the
 // same nonce, for 1 unit to an address they control, and settles it
 // elsewhere before the gateway does. The nonce is "used" and its
 // AuthorizationUsed log exists, but the transfer is not this payment:

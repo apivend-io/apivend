@@ -140,13 +140,14 @@ func base() []client.Object {
 // none, never below their price; sync routes and explicit caps keep theirs.
 func TestDefaultMaxUnsettledPerRoute(t *testing.T) {
 	cheap := policy("prod", "search-price", "search", t0)
+	cheap.Spec.Settlement = &x402v1.Settlement{Mode: "async"}
 	dear := policy("prod", "dear-price", "dear", t0)
 	dear.Spec.Price.Amount = "20"
-	dear.Spec.Settlement = &x402v1.Settlement{MaxUnsettledPerPayer: "50"}
+	dear.Spec.Settlement = &x402v1.Settlement{Mode: "async", MaxUnsettledPerPayer: "50"}
+	// No mode: sync, the default since v0.8.
 	sync := policy("prod", "sync-price", "sync", t0)
-	sync.Spec.Settlement = &x402v1.Settlement{Mode: "sync"}
 	own := policy("prod", "own-price", "own", t0)
-	own.Spec.Settlement = &x402v1.Settlement{MaxUnsettledPerRoute: "2"}
+	own.Spec.Settlement = &x402v1.Settlement{Mode: "async", MaxUnsettledPerRoute: "2"}
 	w := newWorld(t, append(base(), httpRoute("prod", "dear"), httpRoute("prod", "sync"), httpRoute("prod", "own"), cheap, dear, sync, own)...)
 	w.r.DefaultMaxUnsettledPerRoute = "5.00"
 	w.reconcile()
@@ -169,7 +170,7 @@ func TestDefaultMaxUnsettledPerRoute(t *testing.T) {
 func TestPolicyIsProgrammed(t *testing.T) {
 	p := policy("prod", "search-price", "search", t0)
 	p.Spec.Description = "Search API"
-	p.Spec.Settlement = &x402v1.Settlement{MaxUnsettledPerPayer: "0.50"}
+	p.Spec.Settlement = &x402v1.Settlement{Mode: "async", MaxUnsettledPerPayer: "0.50"}
 	p.Spec.Risk = &x402v1.Risk{Freshness: &metav1.Duration{Duration: 2 * time.Second}, OnStateUnavailable: "allow"}
 	w := newWorld(t, append(base(), p)...)
 	w.reconcile()
@@ -458,5 +459,135 @@ func TestSyncPolicyRaisesMessageTimeout(t *testing.T) {
 	extProc, _, _ := unstructured.NestedSlice(w.extensionPolicy("prod", "x402-reports").Object, "spec", "extProc")
 	if got := extProc[0].(map[string]any)["messageTimeout"]; got != "12s" {
 		t.Fatalf("messageTimeout = %v; Envoy would cut off the settlement wait", got)
+	}
+}
+
+func attached(u *unstructured.Unstructured, section string) *unstructured.Unstructured {
+	u.Object["spec"] = map[string]any{"parentRefs": []any{map[string]any{"name": "public", "namespace": "edge", "sectionName": section}}}
+	return u
+}
+
+func listenerPolicy(name string, failOpen bool, sections ...string) *unstructured.Unstructured {
+	u := &unstructured.Unstructured{}
+	u.SetGroupVersionKind(extensionGVK)
+	u.SetNamespace("edge")
+	u.SetName(name)
+	var targets []any
+	for _, s := range sections {
+		targets = append(targets, map[string]any{"group": "gateway.networking.k8s.io", "kind": "Gateway", "name": "public", "sectionName": s})
+	}
+	u.Object["spec"] = map[string]any{"targetRefs": targets, "extProc": []any{map[string]any{"failOpen": failOpen}}}
+	return u
+}
+
+// With NoRoutePolicies the routes are priced and refused as usual, but a
+// route on a listener with its own fail-closed policy gets no per-route
+// EnvoyExtensionPolicy or ReferenceGrant (those written before are removed).
+// A route on a listener without one (none, or one failing open) keeps its
+// own: it is never left unchecked.
+func TestNoRoutePolicies(t *testing.T) {
+	p := policy("prod", "search-price", "search", t0)
+	bad := policy("prod", "broken-price", "broken", t0.Add(time.Second))
+	bad.Spec.Settlement = &x402v1.Settlement{ProviderRef: &x402v1.ProviderRef{Name: "missing"}}
+	demo := policy("prod", "demo-price", "demo", t0.Add(2*time.Second))
+	shop := policy("prod", "shop-price", "shop", t0.Add(3*time.Second))
+	objs := []client.Object{
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: systemNS, Name: "fac-key"}, Data: map[string][]byte{"token": []byte("s3cret\n")}},
+		provider("default"),
+		attached(httpRoute("prod", "search"), "api"), attached(httpRoute("prod", "broken"), "api"),
+		attached(httpRoute("prod", "demo"), "demo"), attached(httpRoute("prod", "shop"), "shop"),
+		listenerPolicy("api-fail-closed", false, "api", "aws"),
+		listenerPolicy("shop-open", true, "shop"),
+		p, bad, demo, shop,
+	}
+	w := newWorld(t, objs...)
+	w.reconcile()
+	for _, n := range []string{"x402-search-price", "x402-broken-price", "x402-demo-price", "x402-shop-price"} {
+		if w.extensionPolicy("prod", n) == nil {
+			t.Fatalf("setup: %s not written", n)
+		}
+	}
+
+	w.r.NoRoutePolicies = true
+	w.reconcile()
+	w.reconcile() // idempotent
+	if w.extensionPolicy("prod", "x402-search-price") != nil || w.extensionPolicy("prod", "x402-broken-price") != nil {
+		t.Fatal("per-route EnvoyExtensionPolicy kept on a covered listener")
+	}
+	if w.extensionPolicy("prod", "x402-demo-price") == nil {
+		t.Fatal("route on a listener without a policy left unchecked")
+	}
+	if w.extensionPolicy("prod", "x402-shop-price") == nil {
+		t.Fatal("route on a listener whose policy fails open left unchecked")
+	}
+	grant := &unstructured.Unstructured{}
+	grant.SetGroupVersionKind(referenceGrantGVK)
+	if err := w.c.Get(context.Background(), types.NamespacedName{Namespace: systemNS, Name: "x402-filter-from-prod"}, grant); err != nil {
+		t.Fatal("ReferenceGrant removed while a route policy still needs it")
+	}
+	table := w.table()
+	if r := table.Match("h", "/", "httproute/prod/search/rule/0/match/0"); r == nil || r.Name != "prod/search-price" {
+		t.Fatalf("route not priced: %+v", r)
+	}
+	if !table.Refused("httproute/prod/broken/rule/0/match/0") {
+		t.Fatal("the rejected policy's route is not refused")
+	}
+	if c := w.condition("prod", "search-price", x402v1.ConditionProgrammed); c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "listener-wide") {
+		t.Fatalf("Programmed = %+v", c)
+	}
+	if c := w.condition("prod", "demo-price", x402v1.ConditionProgrammed); c == nil || !strings.Contains(c.Message, "no fail-closed") {
+		t.Fatalf("demo Programmed = %+v", c)
+	}
+
+	// A price applied before its route: no route policy for it (the route
+	// arrives under the listener's filter), and none once it is there.
+	early := policy("prod", "early-price", "early", t0.Add(4*time.Second))
+	if err := w.c.Create(context.Background(), early); err != nil {
+		t.Fatal(err)
+	}
+	w.reconcile()
+	if w.extensionPolicy("prod", "x402-early-price") != nil {
+		t.Fatal("route policy written for a route that does not exist")
+	}
+	if !w.table().Refused("httproute/prod/early/rule/0/match/0") {
+		t.Fatal("the missing route is not refused")
+	}
+	if err := w.c.Create(context.Background(), attached(httpRoute("prod", "early"), "api")); err != nil {
+		t.Fatal(err)
+	}
+	w.reconcile()
+	if w.extensionPolicy("prod", "x402-early-price") != nil {
+		t.Fatal("route policy written when the route arrived on a covered listener")
+	}
+	if r := w.table().Match("h", "/", "httproute/prod/early/rule/0/match/0"); r == nil {
+		t.Fatal("the arrived route is not priced")
+	}
+
+	// The listener's policy deleted: its routes get their own at once.
+	if err := w.c.Delete(context.Background(), listenerPolicy("api-fail-closed", false, "api", "aws")); err != nil {
+		t.Fatal(err)
+	}
+	w.reconcile()
+	if w.extensionPolicy("prod", "x402-search-price") == nil || w.extensionPolicy("prod", "x402-early-price") == nil {
+		t.Fatal("routes left unchecked after their listener's policy was deleted")
+	}
+	if err := w.c.Create(context.Background(), listenerPolicy("api-fail-closed", false, "api", "aws")); err != nil {
+		t.Fatal(err)
+	}
+	w.reconcile()
+	if w.extensionPolicy("prod", "x402-search-price") != nil {
+		t.Fatal("route policy kept after the listener's policy came back")
+	}
+
+	// All routes covered: no route policy and no grant left.
+	if err := w.c.Delete(context.Background(), demo); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.c.Delete(context.Background(), shop); err != nil {
+		t.Fatal(err)
+	}
+	w.reconcile()
+	if err := w.c.Get(context.Background(), types.NamespacedName{Namespace: systemNS, Name: "x402-filter-from-prod"}, grant); err == nil {
+		t.Fatal("ReferenceGrant kept with no route policy")
 	}
 }

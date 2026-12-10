@@ -82,6 +82,11 @@ type Options struct {
 	// to cover the backend call plus settlement, or the seller serves a
 	// request it can no longer charge for.
 	MinRemaining time.Duration
+	// IgnoreExpiry skips the validBefore check (and MinRemaining) and only
+	// that. Only for identifying a payment that will not be reserved or
+	// settled: the filter's redelivery of the answer a payment was already
+	// charged for. Never for a payment about to be charged.
+	IgnoreExpiry bool
 	// Contract, when set, checks signatures that are not the payer's own key
 	// against the payer as a contract wallet. Nil: EOA signatures only.
 	Contract ContractChecker
@@ -179,7 +184,7 @@ func Verify(ctx context.Context, p *x402.PaymentPayload, offers []Offer, now tim
 		return nil, refused(x402.ErrValidAfter, "authorization is not valid yet")
 	}
 	deadline := big.NewInt(now.Add(opt.MinRemaining).Unix())
-	if auth.ValidBefore.Cmp(deadline) <= 0 {
+	if !opt.IgnoreExpiry && auth.ValidBefore.Cmp(deadline) <= 0 {
 		return nil, refused(x402.ErrValidBefore, "authorization expired or expires too soon to settle")
 	}
 

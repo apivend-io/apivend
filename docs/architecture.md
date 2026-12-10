@@ -42,12 +42,12 @@ response to decide whether to charge.
    expire), settles it, writes the receipt and lowers the payer's unsettled
    total.
 
-With `settlement.mode: sync`, step 5 waits for step 6: the response leaves
+With `settlement.mode: sync` (the default), step 5 waits for step 6: the response leaves
 only once the payment has settled, with the transaction in
 `PAYMENT-RESPONSE`. If settlement fails, the caller gets 402 instead of the
 response.
 
-In async mode (the default), `PAYMENT-RESPONSE` says `success: true` with an
+In async mode, `PAYMENT-RESPONSE` says `success: true` with an
 empty `transaction`: the transfer has not been sent yet. The x402
 specification describes settling before responding; responding first keeps a
 paid request as fast as an unpaid one, and the cap on unsettled payments

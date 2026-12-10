@@ -105,7 +105,7 @@ func testTable(t *testing.T) *pricing.Table {
 			Match:       pricing.MatchConfig{PathPrefix: prefix},
 			Price:       pricing.PriceConfig{Amount: "0.01", Currency: "USD"},
 			Accepts:     []pricing.AcceptConfig{{Network: "base-sepolia", Asset: "USDC", PayTo: payTo}},
-			Settlement:  pricing.SettlementConfig{MaxUnsettledPerPayer: "0.03"},
+			Settlement:  pricing.SettlementConfig{Mode: "async", MaxUnsettledPerPayer: "0.03"},
 		}
 	}
 	lenient := route("lenient", "/lenient")

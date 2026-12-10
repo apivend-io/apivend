@@ -81,8 +81,8 @@ type DiscoveryConfig struct {
 }
 
 type SettlementConfig struct {
-	// Mode is "async" (default: respond, then settle) or "sync" (hold the
-	// response until the payment has settled).
+	// Mode is "sync" (the default: hold the response until the payment has
+	// settled) or "async" (respond, then settle).
 	Mode string `json:"mode,omitempty"`
 	// SyncTimeout bounds the wait in sync mode, e.g. "10s" (the default).
 	// The gateway's ext_proc message timeout must be at least this long.
@@ -140,6 +140,11 @@ const (
 	defaultMaxUnsettled      = "1.00"
 	defaultProvider          = "default"
 )
+
+// IsSync reports whether a route with this settlement mode settles before
+// it answers: "sync", and an unset mode (the default since v0.8). Only
+// "async" answers first.
+func IsSync(mode string) bool { return mode != "async" }
 
 // DefaultSyncTimeout is how long a sync route waits for settlement.
 const DefaultSyncTimeout = 10 * time.Second
@@ -306,8 +311,8 @@ func buildRoute(rc RouteConfig, batch *BatchConfig) (*Route, error) {
 		routePrefix:   rc.Match.EnvoyRoutePrefix,
 	}
 	switch rc.Settlement.Mode {
-	case "", "async":
-	case "sync":
+	case "async":
+	case "", "sync":
 		r.Sync, r.SyncTimeout = true, DefaultSyncTimeout
 		if rc.Settlement.SyncTimeout != "" {
 			d, err := time.ParseDuration(rc.Settlement.SyncTimeout)

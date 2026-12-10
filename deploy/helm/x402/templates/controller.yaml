@@ -116,6 +116,9 @@ spec:
             {{- with .Values.controller.defaultMaxUnsettledPerRoute }}
             - -default-max-unsettled-per-route={{ . }}
             {{- end }}
+            {{- if has (toString .Values.controller.noRoutePolicies) (list "true" "t") }}
+            - -no-route-policies
+            {{- end }}
             {{- with .Values.controller.batch.receiverAuthorizer }}
             - -batch-receiver-authorizer={{ . }}
             - -batch-withdraw-delay={{ $.Values.controller.batch.withdrawDelay }}

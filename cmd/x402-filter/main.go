@@ -222,8 +222,23 @@ func main() {
 	if redeliver != nil && check == extproc.AnswerCheckOff {
 		log.Warn("-redeliver-window has no effect with -answer-check=off: only answers the check holds are kept")
 	}
-	srv := extproc.NewServer(table, state, extproc.Options{Logger: log, MinRemaining: *minRemaining, Metrics: m, Contract: contract, Channels: channels, RefuseUnpriced: refuse,
-		AnswerCheck: check, AnswerMaxBytes: *answerMax, Redeliveries: redeliver, RedeliverWindow: *redeliverWindow})
+	var schemes []extproc.Scheme
+	for _, setup := range schemeSetups {
+		sch, err := setup(stateRedis, log)
+		if err != nil {
+			log.Error("payment scheme", "err", err)
+			os.Exit(2)
+		}
+		if sch != nil {
+			schemes = append(schemes, sch)
+		}
+	}
+	opts := extproc.Options{Logger: log, MinRemaining: *minRemaining, Metrics: m, Contract: contract, Channels: channels, RefuseUnpriced: refuse,
+		AnswerCheck: check, AnswerMaxBytes: *answerMax, Redeliveries: redeliver, RedeliverWindow: *redeliverWindow, Schemes: schemes}
+	for _, adjust := range optionSetups {
+		adjust(&opts, log)
+	}
+	srv := extproc.NewServer(table, state, opts)
 
 	lis, err := net.Listen("tcp", *listen)
 	if err != nil {
@@ -264,6 +279,16 @@ func main() {
 		os.Exit(1)
 	}
 }
+
+// schemeSetups set up other ways to pay (extproc.Options.Schemes), each
+// from its own configuration; a setup returns nil when it is not
+// configured. Files built into this binary beside main.go add to it; the
+// open-source build has none.
+var schemeSetups []func(rdb redis.UniversalClient, log *slog.Logger) (extproc.Scheme, error)
+
+// optionSetups adjust the server's options from their own configuration,
+// like schemeSetups; the open-source build has none.
+var optionSetups []func(o *extproc.Options, log *slog.Logger)
 
 func watchConfigFile(ctx context.Context, log *slog.Logger, srv *extproc.Server, configPath string, every time.Duration) {
 	reload := func() {

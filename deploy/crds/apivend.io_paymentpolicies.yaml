@@ -250,8 +250,8 @@ spec:
                     type: string
                   mode:
                     description: |-
-                      Mode is async (respond, then settle; the default) or sync (hold the
-                      response until the payment has settled, up to 10s).
+                      Mode is sync (hold the response until the payment has settled, up to
+                      10s; the default) or async (respond, then settle).
                     enum:
                     - async
                     - sync

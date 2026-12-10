@@ -1,5 +1,62 @@
 # Changelog
 
+## v0.8.0
+
+### Changed
+
+- **Settlement is `sync` by default.** A route that sets no
+  `settlement.mode` now answers only once its payment has settled, with the
+  transaction in `PAYMENT-RESPONSE`; before, it answered first and settled
+  right after. This is how we run every route ourselves. Set `mode: async`
+  to keep the old behaviour. The controller gives such routes the longer
+  ext_proc message timeout sync needs (the settlement wait plus two seconds).
+- **The chart caps unsettled payments per async route at 5 USD by
+  default** (`controller.defaultMaxUnsettledPerRoute`, was no cap), for
+  policies that set no `maxUnsettledPerRoute`; never below a route's price.
+  Set it to `""` for no cap. Sync routes are not capped.
+
+### Fixed
+
+- **A repeated paid request gets its kept answer for the whole
+  `-redeliver-window`.** A repeat that resent the payment it was charged
+  to was refused with `invalid_exact_evm_payload_authorization_valid_before`
+  once that payment had less than `-min-validity-remaining` (default 30 s)
+  left, so with the usual 60 s signatures a repeat after about 30 s got a
+  402 instead of its answer. That payment now unlocks its own kept answer
+  until the window ends, however little validity it has left. Every other
+  check still applies (signature, amount, payee, the same payer and
+  request), it is never reserved or charged again, and nothing else is
+  exempt from the expiry check: a payment that was never used must still
+  have the validity to be charged.
+- **Generated discovery schemas describe every array element.** The output
+  schema derived from a route's example took array items from the first
+  element only, so an example whose elements differ failed its own schema,
+  and directories that check it (Coinbase's x402 Bazaar) dropped the route.
+  Items now cover all elements: properties of any, required only if in all.
+
+### Added
+
+- **`-no-route-policies` (chart `controller.noRoutePolicies`, default
+  off).** The controller writes no EnvoyExtensionPolicy per priced route
+  and removes those it wrote before; the gateway's listener-wide policies
+  apply the payment filter. With per-route policies, Envoy can switch a new
+  route to its new filter before the listener carrying that filter is in
+  place, and serve the route unchecked for a few seconds. Turn it on only
+  when every listener with priced routes has a fail-closed
+  EnvoyExtensionPolicy of its own (`failOpen: false`, a message timeout
+  covering your `sync` routes' settlement wait plus two seconds, mode
+  override allowed); a route whose listener has none keeps its own policy.
+- **Other ways to pay, as plug-ins.** `extproc.Options.Schemes` takes
+  payment schemes the price table does not describe: each offers its own
+  entries in a route's `402`, verifies and records its own payments, and
+  can be the only way to pay on hosts it names. The open-source filter
+  builds with none; `cmd/x402-filter` has a hook for builds that add some.
+- **Chart: `filter.extraEnv`, `filter.extraVolumes` and
+  `filter.extraVolumeMounts`** for settings a build of the filter reads
+  beyond its flags.
+- **`x402-pay -d`** sends a request body with the unpaid and the paid
+  request (`@file` reads it from a file), for paid `POST` routes.
+
 ## v0.7.0
 
 ### Changed

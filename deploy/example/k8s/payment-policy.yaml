@@ -38,7 +38,10 @@ spec:
       asset: USDC
       payTo: "0x209693Bc6afc0C5328bA36FaF03C514EF312287C"   # replace
   settlement:
-    mode: async
+    # sync (the default): the answer waits for the payment to settle.
+    # async: answer first, settle right after (maxUnsettledPerPayer caps
+    # what one payer can owe meanwhile).
+    mode: sync
     providerRef:
       name: default
     maxUnsettledPerPayer: "1.00"

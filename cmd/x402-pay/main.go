@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -28,6 +29,7 @@ func main() {
 	host := flag.String("host", "", "override the Host header")
 	flag.StringVar(&saveTo, "save", "", "also write the PAYMENT-SIGNATURE header sent to this file (to replay it later, e.g. in a crash test)")
 	var headers headerFlags
+	data := flag.String("d", "", "request body, sent with the unpaid and the paid request; @file reads it from a file")
 	flag.Var(&headers, "H", "extra request header \"Name: value\" (repeatable); X402_HEADERS adds one per line, for values that should not appear in the process list")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: X402_PRIVATE_KEY=0x... x402-pay [-X METHOD] [-host HOST] [-H 'Name: value'] URL")
@@ -46,7 +48,19 @@ func main() {
 			}
 		}
 	}
-	if err := run(*method, flag.Arg(0), *host, headers); err != nil {
+	var body []byte
+	if *data != "" {
+		body = []byte(*data)
+		if strings.HasPrefix(*data, "@") {
+			b, err := os.ReadFile(strings.TrimPrefix(*data, "@"))
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "x402-pay:", err)
+				os.Exit(1)
+			}
+			body = b
+		}
+	}
+	if err := run(*method, flag.Arg(0), *host, headers, body); err != nil {
 		fmt.Fprintln(os.Stderr, "x402-pay:", err)
 		os.Exit(1)
 	}
@@ -71,10 +85,14 @@ func (h *headerFlags) Set(v string) error {
 	return nil
 }
 
-func run(method, url, host string, headers headerFlags) error {
+func run(method, url, host string, headers headerFlags, data []byte) error {
 	client := &http.Client{Timeout: 30 * time.Second}
 	do := func(sig string) (*http.Response, []byte, error) {
-		req, err := http.NewRequest(method, url, nil)
+		var reqBody io.Reader
+		if data != nil {
+			reqBody = bytes.NewReader(data)
+		}
+		req, err := http.NewRequest(method, url, reqBody)
 		if err != nil {
 			return nil, nil, err
 		}

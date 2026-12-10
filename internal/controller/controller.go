@@ -7,6 +7,15 @@
 //     switches the ext_proc filter on for that route only,
 //   - ReferenceGrants so those policies may point at the filter Service.
 //
+// With NoRoutePolicies the last two are not written (and ones written
+// before are removed): the gateway's own listener-wide, fail-closed policy
+// sends every request to the filter, which charges what the price table
+// prices and refuses unpriced routes it is told to refuse. A route-level
+// policy replaces the listener's for its route, and Envoy can apply that
+// switch before the listener carrying the new filter is in place, serving
+// the new route with no filter at all for a few seconds; without per-route
+// policies there is no switch.
+//
 // Every reconcile renders the whole state from scratch. Policies are few and
 // the render is cheap; that keeps conflict handling and deletion trivial.
 package controller
@@ -82,6 +91,11 @@ type Reconciler struct {
 	// DefaultMaxUnsettledPerRoute applies to policies that set no
 	// settlement.maxUnsettledPerRoute ("" : no cap).
 	DefaultMaxUnsettledPerRoute string
+	// NoRoutePolicies: write no per-route EnvoyExtensionPolicies (and remove
+	// those written before). Only for gateways whose listeners carry a
+	// fail-closed policy of their own, with a message timeout covering sync
+	// routes; otherwise priced routes would be served free.
+	NoRoutePolicies bool
 }
 
 // DefaultMessageTimeout is Reconciler.MessageTimeout when unset.
@@ -103,14 +117,27 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	})
 	route := &unstructured.Unstructured{}
 	route.SetGroupVersionKind(httpRouteGVK)
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		Named("x402").
 		Watches(&x402v1.PaymentPolicy{}, all).
 		Watches(&x402v1.SettlementProvider{}, all).
 		Watches(&corev1.Secret{}, ownNamespace).
 		Watches(&corev1.ConfigMap{}, ownNamespace).
-		Watches(route, all).
-		Complete(r)
+		Watches(route, all)
+	if r.NoRoutePolicies {
+		// A listener's own policy deleted, or changed to fail open, must
+		// give its routes their own policies at once (listenerCovered).
+		// Ours are left out: their status changes would only re-render.
+		eep := &unstructured.Unstructured{}
+		eep.SetGroupVersionKind(extensionGVK)
+		b = b.Watches(eep, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
+			if o.GetLabels()[managedByLabel] == managedByValue {
+				return nil
+			}
+			return []reconcile.Request{syncRequest}
+		}))
+	}
+	return b.Complete(r)
 }
 
 // Reconcile renders the whole configuration.
@@ -263,26 +290,62 @@ func (r *Reconciler) syncPolicies(ctx context.Context, providers map[string]bool
 		return err
 	}
 
-	// 2. Gateway wiring, then status.
+	// 2. Gateway wiring, then status. With NoRoutePolicies a route gets its
+	// own policy only when a listener it attaches to has no fail-closed
+	// policy of its own (listenerCovered): it is never left unchecked.
+	needs := func(p *x402v1.PaymentPolicy) (bool, error) {
+		if !r.NoRoutePolicies {
+			return true, nil
+		}
+		ok, err := r.listenerCovered(ctx, p)
+		return !ok, err
+	}
+	var withPolicy []renderedPolicy
+	var refusedWithPolicy []*x402v1.PaymentPolicy
 	namespaces := map[string]bool{}
 	for _, a := range accepted {
-		namespaces[a.policy.Namespace] = true
+		need, err := needs(a.policy)
+		if err != nil {
+			return err
+		}
+		if need {
+			withPolicy = append(withPolicy, a)
+			namespaces[a.policy.Namespace] = true
+		}
 	}
 	for _, p := range refused {
-		namespaces[p.Namespace] = true
+		need, err := needs(p)
+		if err != nil {
+			return err
+		}
+		if need {
+			refusedWithPolicy = append(refusedWithPolicy, p)
+			namespaces[p.Namespace] = true
+		}
 	}
 	if err := r.syncReferenceGrants(ctx, namespaces); err != nil {
 		return err
 	}
+	own := map[*x402v1.PaymentPolicy]bool{}
+	for _, a := range withPolicy {
+		own[a.policy] = true
+	}
 	for _, a := range accepted {
 		programmed := metav1.Condition{Type: x402v1.ConditionProgrammed, Status: metav1.ConditionTrue, Reason: "Programmed",
 			Message: "price table and gateway extension policy written"}
-		if err := r.applyExtensionPolicy(ctx, a.policy); err != nil {
-			if !isGatewayMissing(err) {
-				return err
+		if !own[a.policy] {
+			programmed.Message = "price table written; the gateway's listener-wide policy applies the payment filter"
+		} else {
+			if r.NoRoutePolicies {
+				programmed.Message = "price table and gateway extension policy written: a listener of this route has no fail-closed EnvoyExtensionPolicy of its own"
 			}
-			programmed.Status, programmed.Reason = metav1.ConditionFalse, "GatewayNotSupported"
-			programmed.Message = "could not create EnvoyExtensionPolicy: is Envoy Gateway installed? (" + err.Error() + ")"
+			if err := r.applyExtensionPolicy(ctx, a.policy); err != nil {
+				if !isGatewayMissing(err) {
+					return err
+				}
+				programmed.Status, programmed.Reason = metav1.ConditionFalse, "GatewayNotSupported"
+				programmed.Message = "could not create EnvoyExtensionPolicy: is Envoy Gateway installed? (" + err.Error() + ")"
+			}
 		}
 		acceptedCond := metav1.Condition{Type: x402v1.ConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", Message: "policy is valid"}
 		if err := r.setPolicyConditions(ctx, a.policy, acceptedCond, programmed); err != nil {
@@ -290,12 +353,104 @@ func (r *Reconciler) syncPolicies(ctx context.Context, providers map[string]bool
 		}
 	}
 	// A refused route keeps the filter attached, so the refusal is applied.
-	for _, p := range refused {
+	for _, p := range refusedWithPolicy {
 		if err := r.applyExtensionPolicy(ctx, p); err != nil && !isGatewayMissing(err) {
 			return err
 		}
 	}
-	return r.pruneExtensionPolicies(ctx, accepted, refused)
+	return r.pruneExtensionPolicies(ctx, withPolicy, refusedWithPolicy)
+}
+
+// listenerCovered reports whether every listener the policy's HTTPRoute
+// attaches to has a fail-closed EnvoyExtensionPolicy of its own: one in the
+// Gateway's namespace targeting that Gateway (with the listener's section
+// name, or none), whose ext_proc entries all fail closed. A route with no
+// parents is not covered. A route that does not exist (yet) is: nothing
+// serves it, and a policy written for it now would make its arrival switch
+// from the listener's filter to its own, the very gap this mode closes;
+// the route is checked again when it appears.
+func (r *Reconciler) listenerCovered(ctx context.Context, p *x402v1.PaymentPolicy) (bool, error) {
+	route := &unstructured.Unstructured{}
+	route.SetGroupVersionKind(httpRouteGVK)
+	if err := r.Get(ctx, types.NamespacedName{Namespace: p.Namespace, Name: p.Spec.TargetRef.Name}, route); err != nil {
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		if isGatewayMissing(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	parents, _, _ := unstructured.NestedSlice(route.Object, "spec", "parentRefs")
+	if len(parents) == 0 {
+		return false, nil
+	}
+	list := &unstructured.UnstructuredList{}
+	list.SetGroupVersionKind(extensionGVK)
+	if err := r.List(ctx, list); err != nil {
+		if isGatewayMissing(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	for _, raw := range parents {
+		ref, _ := raw.(map[string]any)
+		kind, _ := ref["kind"].(string)
+		group, hasGroup := ref["group"].(string)
+		if (kind != "" && kind != "Gateway") || (hasGroup && group != httpRouteGVK.Group) {
+			return false, nil
+		}
+		name, _ := ref["name"].(string)
+		ns, _ := ref["namespace"].(string)
+		if ns == "" {
+			ns = p.Namespace
+		}
+		section, _ := ref["sectionName"].(string)
+		if !gatewayPolicyFor(list.Items, ns, name, section) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// gatewayPolicyFor: one of the policies in ns targets Gateway name (the
+// whole Gateway, or listener section when section is set) and fails closed.
+func gatewayPolicyFor(eeps []unstructured.Unstructured, ns, name, section string) bool {
+	for i := range eeps {
+		e := &eeps[i]
+		if e.GetNamespace() != ns || !failsClosed(e) {
+			continue
+		}
+		targets, _, _ := unstructured.NestedSlice(e.Object, "spec", "targetRefs")
+		if t, ok, _ := unstructured.NestedMap(e.Object, "spec", "targetRef"); ok {
+			targets = append(targets, t)
+		}
+		for _, raw := range targets {
+			t, _ := raw.(map[string]any)
+			if t["kind"] != "Gateway" || t["name"] != name {
+				continue
+			}
+			if s, _ := t["sectionName"].(string); s == "" || s == section {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// failsClosed: the policy has ext_proc entries and none fails open.
+func failsClosed(e *unstructured.Unstructured) bool {
+	procs, _, _ := unstructured.NestedSlice(e.Object, "spec", "extProc")
+	if len(procs) == 0 {
+		return false
+	}
+	for _, raw := range procs {
+		p, _ := raw.(map[string]any)
+		if open, _ := p["failOpen"].(bool); open {
+			return false
+		}
+	}
+	return true
 }
 
 func refusePrefix(p *x402v1.PaymentPolicy) string {
@@ -324,7 +479,7 @@ func (r *Reconciler) acceptPolicy(ctx context.Context, p *x402v1.PaymentPolicy, 
 	// settles before it serves, so its unsettled amount is only what is
 	// settling at that moment.
 	// A route priced above the default gets its own price as the cap.
-	if d := r.DefaultMaxUnsettledPerRoute; d != "" && rc.Settlement.MaxUnsettledPerRoute == "" && rc.Settlement.Mode != "sync" {
+	if d := r.DefaultMaxUnsettledPerRoute; d != "" && rc.Settlement.MaxUnsettledPerRoute == "" && !pricing.IsSync(rc.Settlement.Mode) {
 		rc.Settlement.MaxUnsettledPerRoute = d
 		if price, ok := new(big.Rat).SetString(rc.Price.Amount); ok {
 			if cap, ok := new(big.Rat).SetString(d); ok && price.Cmp(cap) > 0 {
@@ -554,7 +709,7 @@ func (r *Reconciler) applyExtensionPolicy(ctx context.Context, p *x402v1.Payment
 	if timeout <= 0 {
 		timeout = DefaultMessageTimeout
 	}
-	if p.Spec.Settlement != nil && p.Spec.Settlement.Mode == "sync" {
+	if p.Spec.Settlement == nil || pricing.IsSync(p.Spec.Settlement.Mode) {
 		// The filter holds the response while the payment settles.
 		timeout = max(timeout, pricing.DefaultSyncTimeout+2*time.Second)
 	}

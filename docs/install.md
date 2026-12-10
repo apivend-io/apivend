@@ -40,7 +40,7 @@ kubectl -n x402-system create secret generic x402-rpc \
 ### 2. The chart
 
 ```sh
-helm install x402 oci://ghcr.io/apivend-io/charts/x402 --version 0.7.0 \
+helm install x402 oci://ghcr.io/apivend-io/charts/x402 --version 0.8.0 \
   -n x402-system \
   --set redis.url=redis://redis.x402-system.svc:6379/0 \
   --set 'rpc[0].network=base-sepolia' \
@@ -77,7 +77,7 @@ spec:
   price: { amount: "0.01", currency: USD }
   accepts:
     - { network: base-sepolia, asset: USDC, payTo: "0xYourWallet" }
-  settlement: { mode: async, providerRef: { name: default }, maxUnsettledPerPayer: "1.00" }
+  settlement: { mode: sync, providerRef: { name: default } }
 ```
 
 `deploy/example/k8s/payment-policy.yaml` shows every field with comments.
@@ -140,15 +140,14 @@ skips the compliance screening some facilitators do.
 
 ### Choices per route
 
-- **`settlement.mode`**: `async` (the default) answers first and settles
-  right after; `maxUnsettledPerPayer` caps what one payer can owe meanwhile,
-  and `maxUnsettledPerRoute` what the route may have unsettled across all
-  payers (past it, 503 with `Retry-After` until settlements catch up; the
-  chart's `controller.defaultMaxUnsettledPerRoute` sets it for policies that
-  do not).
-  `sync` holds the response until the payment has settled and returns the
-  transaction in `PAYMENT-RESPONSE`; if settlement fails, the caller gets 402
-  instead of the response.
+- **`settlement.mode`**: `sync` (the default) holds the response until the
+  payment has settled and returns the transaction in `PAYMENT-RESPONSE`; if
+  settlement fails, the caller gets 402 instead of the response.
+  `async` answers first and settles right after; `maxUnsettledPerPayer` caps
+  what one payer can owe meanwhile, and `maxUnsettledPerRoute` what the route
+  may have unsettled across all payers (past it, 503 with `Retry-After` until
+  settlements catch up; the chart's `controller.defaultMaxUnsettledPerRoute`,
+  5 USD by default, sets it for policies that do not).
 - **`risk.onStateUnavailable`**: `deny` (the default) refuses priced
   requests when Redis or chain data cannot be reached; `allow` serves them
   unpaid.

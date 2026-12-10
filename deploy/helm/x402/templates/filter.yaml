@@ -115,6 +115,13 @@ spec:
                   name: {{ required "hostedState.existingSecret.name is required with hostedState.url" .Values.hostedState.existingSecret.name }}
                   key: {{ .Values.hostedState.existingSecret.key }}
             {{- end }}
+            {{- with .Values.filter.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.filter.extraVolumeMounts }}
+          volumeMounts:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           ports:
             - { name: grpc, containerPort: 9002 }
             - { name: metrics, containerPort: 9102 }
@@ -126,6 +133,10 @@ spec:
           {{- include "x402.containerSecurity" . | nindent 10 }}
           resources:
             {{- toYaml .Values.filter.resources | nindent 12 }}
+      {{- with .Values.filter.extraVolumes }}
+      volumes:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
 ---
 apiVersion: v1
 kind: Service

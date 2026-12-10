@@ -35,6 +35,7 @@ func main() {
 		leaderElect   = flag.Bool("leader-elect", true, "run only one active controller")
 		batchAuth     = flag.String("batch-receiver-authorizer", "", "address of our batch-settlement claim key (the settler holds the key); empty: no route may offer batch-settlement")
 		routeCap      = flag.String("default-max-unsettled-per-route", "", "served-but-unsettled cap per async route across payers, in USD, for policies that set none (empty: no cap)")
+		noRoutePol    = flag.Bool("no-route-policies", false, "write no per-route EnvoyExtensionPolicies (and remove earlier ones); only when every listener serving priced routes has its own fail-closed policy to the filter with a message timeout of at least 12s")
 		batchDelay    = flag.Uint64("batch-withdraw-delay", 86400, "batch-settlement withdrawal delay in seconds (900 to 2592000): how long a payer waits to withdraw, and our window to claim")
 	)
 	flag.Parse()
@@ -78,6 +79,7 @@ func main() {
 		ProvidersSecret: *providersSec,
 		FilterService:   *filterService,
 		FilterPort:      *filterPort,
+		NoRoutePolicies: *noRoutePol,
 		MessageTimeout:  *msgTimeout,
 
 		DefaultMaxUnsettledPerRoute: *routeCap,

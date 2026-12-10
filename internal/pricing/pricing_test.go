@@ -209,3 +209,22 @@ func TestMaxUnsettledPerRoute(t *testing.T) {
 		t.Fatalf("cap below the price: %v", err)
 	}
 }
+
+// Since v0.8 a route that names no settlement mode is sync: it answers
+// only once its payment has settled. "async" is opt-in.
+func TestSettlementDefaultsToSync(t *testing.T) {
+	cfg := func(mode string) Config {
+		return Config{Routes: []RouteConfig{{Name: "r", Description: "d", Match: MatchConfig{PathPrefix: "/r"},
+			Price: PriceConfig{Amount: "0.01", Currency: "USD"}, Accepts: []AcceptConfig{{Network: "base-sepolia", Asset: "USDC", PayTo: "0x209693Bc6afc0C5328bA36FaF03C514EF312287C"}},
+			Settlement: SettlementConfig{Mode: mode}}}}
+	}
+	for mode, want := range map[string]bool{"": true, "sync": true, "async": false} {
+		table, err := Build(cfg(mode))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r := table.Route("r"); r == nil || r.Sync != want || IsSync(mode) != want {
+			t.Errorf("mode %q: sync = %v, want %v", mode, r != nil && r.Sync, want)
+		}
+	}
+}

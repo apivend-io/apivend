@@ -71,7 +71,7 @@ claimed in batches). See [docs/BATCH-SETTLEMENT.md](docs/BATCH-SETTLEMENT.md).
 
 ## Status
 
-**v0.7: early.** The gateway has served and settled real payments on Base
+**v0.8: early.** The gateway has served and settled real payments on Base
 Sepolia and on Base mainnet, behind Envoy Gateway on Kubernetes. It has not
 run at volume yet. What has been tested, and against what, is in
 [docs/status.md](docs/status.md).
@@ -86,7 +86,7 @@ On Kubernetes with Envoy Gateway, the Helm chart installs the filter, the
 settler and the controller:
 
 ```sh
-helm install x402 oci://ghcr.io/apivend-io/charts/x402 --version 0.7.0 \
+helm install x402 oci://ghcr.io/apivend-io/charts/x402 --version 0.8.0 \
   -n x402-system --create-namespace \
   --set redis.url=redis://redis.x402-system.svc:6379/0
 ```
@@ -97,15 +97,15 @@ including standalone Envoy without Kubernetes, is in
 
 ## How it fits together
 
-```
-caller ──> Envoy ──────────────> your API
-             │  ext_proc
-             v
-         x402-filter ──> Redis <── x402-settler ──> facilitator or chain
-             ^                          │
-             │ price table              v
-       x402-controller              PostgreSQL (receipts)
-       (PaymentPolicy, SettlementProvider)
+```mermaid
+flowchart LR
+  caller --> envoy[Envoy] --> api[your API]
+  envoy -- ext_proc --> filter[x402-filter]
+  controller["x402-controller<br/>(PaymentPolicy, SettlementProvider)"] -- price table --> filter
+  filter --> redis[(Redis)]
+  settler[x402-settler] --> redis
+  settler --> chain[facilitator or chain]
+  settler --> pg[("PostgreSQL<br/>(receipts)")]
 ```
 
 [docs/architecture.md](docs/architecture.md) explains each part and the rules

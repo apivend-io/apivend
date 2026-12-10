@@ -241,7 +241,7 @@ func TestRedeliverKeepsOnlySettled(t *testing.T) {
 }
 
 // A payment already charged for another request does not unlock a kept
-// answer (Grokky, 2026-11-27: a still-valid used signature read the
+// answer (outside QA, 2026-11-27: a still-valid used signature read the
 // wallet's other kept answers). It is refused as used.
 func TestRedeliverNotForAPaymentUsedElsewhere(t *testing.T) {
 	c, state, keep, _ := setupRedeliver(t)
@@ -329,7 +329,7 @@ func waiting(t *testing.T, out <-chan *extprocv3.ProcessingResponse) {
 }
 
 // A repeat sent while the first call is still being answered (a client that
-// timed out) waits for it and gets its answer, charged once (Grokky,
+// timed out) waits for it and gets its answer, charged once (outside QA,
 // 2026-11-27, finding 1).
 func TestRedeliverRepeatWaitsForInFlight(t *testing.T) {
 	c, state, _, _ := setupRedeliver(t)
@@ -521,4 +521,76 @@ func TestRedeliverIgnoresAccessCookies(t *testing.T) {
 	if repeatWith(t, c, "/sync?q=c", "cookie", "CF_Authorization=jwt3; app=y").GetRequestHeaders() == nil {
 		t.Fatal("another API cookie got the kept answer")
 	}
+}
+
+// setupRedeliverClock is setupRedeliver with the filter's clock too, and
+// production's MinRemaining (the filter's -min-validity-remaining default).
+func setupRedeliverClock(t *testing.T) (extprocv3.ExternalProcessorClient, *spyState, *spyKeep, *time.Time) {
+	t.Helper()
+	clock := time.Now()
+	now := func() time.Time { return clock }
+	keep := &spyKeep{kept: make(chan string, 4)}
+	keep.Now = now
+	state := &spyState{Memory: payerstate.NewMemory(), events: make(chan string, 16)}
+	c := serveWith(t, state, extproc.Options{AnswerCheck: extproc.AnswerCheckEnforce, Redeliveries: keep,
+		MinRemaining: 30 * time.Second, Now: now})
+	return c, state, keep, &clock
+}
+
+// paidSig pays path with a payment signed now and answers 200; it returns
+// the payment.
+func paidSig(t *testing.T, c extprocv3.ExternalProcessorClient, path string) string {
+	t.Helper()
+	sig := pay(t, challenge(t, open(t, c).request(path), 402))
+	e := open(t, c)
+	if e.request(path, "payment-signature", sig).GetRequestHeaders() == nil {
+		t.Fatal("paid request refused")
+	}
+	e.roundTrip(&extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+		ResponseHeaders: headers(":status", "200", "content-type", "application/json")}})
+	e.body(`{"results":[1]}`)
+	return sig
+}
+
+// The payment an answer was charged to, resent late in the window, gets the
+// answer although it has too little validity left to be charged (outside QA,
+// 2026-12-09: a repeat from about +30 s got a 402; we promise 60 s).
+func TestRedeliverSamePaymentNearExpiry(t *testing.T) {
+	c, state, keep, clock := setupRedeliverClock(t)
+	sig := paidSig(t, c, "/sync?q=a")
+	state.expect(t, "commit")
+	keep.expectKept(t)
+	for _, after := range []time.Duration{45 * time.Second, 59 * time.Second} {
+		*clock = time.Now().Add(after)
+		im := open(t, c).request("/sync?q=a", "payment-signature", sig).GetImmediateResponse()
+		if im == nil || im.Status.Code != 200 || string(im.Body) != `{"results":[1]}` {
+			t.Fatalf("+%v: same payment resent: %v", after, im)
+		}
+	}
+	state.expectNone(t)
+}
+
+// Near expiry, nothing else unlocks: not the charged payment on another
+// request, not a payment never used, not after the window.
+func TestRedeliverNearExpiryOnlyItsOwnAnswer(t *testing.T) {
+	c, state, keep, clock := setupRedeliverClock(t)
+	sig := paidSig(t, c, "/sync?q=a")
+	state.expect(t, "commit")
+	keep.expectKept(t)
+	fresh := pay(t, challenge(t, open(t, c).request("/sync?q=a"), 402)) // signed now, never used
+
+	*clock = time.Now().Add(45 * time.Second)
+	got := challenge(t, open(t, c).request("/sync?q=b", "payment-signature", sig), 402)
+	if got.Error != x402.ErrValidBefore {
+		t.Fatalf("other request: error = %q", got.Error)
+	}
+	got = challenge(t, open(t, c).request("/sync?q=a", "payment-signature", fresh), 402)
+	if got.Error != x402.ErrValidBefore {
+		t.Fatalf("unused payment near expiry: error = %q", got.Error)
+	}
+	*clock = time.Now().Add(extproc.DefaultRedeliverWindow + time.Second)
+	if open(t, c).request("/sync?q=a", "payment-signature", sig).GetImmediateResponse().GetStatus().GetCode() == 200 {
+		t.Fatal("redelivered after the window")
+	}
+	state.expectNone(t)
 }

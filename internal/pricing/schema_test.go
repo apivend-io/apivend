@@ -14,3 +14,21 @@ func TestSchemaOf(t *testing.T) {
 		t.Fatalf("schema:\n%s\nwant\n%s", got, want)
 	}
 }
+
+// Array items are described by every element, so a list whose elements
+// differ (the recall check's Safety Gate and CPSC alerts) validates
+// against its own schema: required only what all elements carry.
+func TestSchemaOfMixedArray(t *testing.T) {
+	s := SchemaOf([]any{
+		map[string]any{"source": "safety-gate", "level": "Serious risk", "n": 1.0},
+		map[string]any{"source": "cpsc", "contact": "phone", "n": 1.5},
+	})
+	items := s["items"].(map[string]any)
+	if req := items["required"].([]string); len(req) != 2 || req[0] != "n" || req[1] != "source" {
+		t.Errorf("required %v", req)
+	}
+	props := items["properties"].(map[string]any)
+	if props["level"] == nil || props["contact"] == nil || props["n"].(map[string]any)["type"] != "number" {
+		t.Errorf("properties %v", props)
+	}
+}

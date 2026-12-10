@@ -71,6 +71,11 @@ filter:
   # not charged twice. Empty: the filter's default, 60s. At most 1h; "0s"
   # disables.
   redeliverWindow: ""
+  # More environment, volumes and mounts for the filter container, for
+  # settings a build of the filter reads beyond the flags above.
+  extraEnv: []
+  extraVolumes: []
+  extraVolumeMounts: []
   resources: {}
 
 settler:
@@ -101,8 +106,17 @@ controller:
   # Served-but-unsettled cap per async route, across all payers, in USD, for
   # PaymentPolicies that set no settlement.maxUnsettledPerRoute (never below
   # a route's price). Payer addresses are free, so the per-payer cap alone
-  # does not bound a seller's loss. Empty: no cap.
-  defaultMaxUnsettledPerRoute: ""
+  # does not bound a seller's loss. Empty: no cap. Sync routes (the default)
+  # settle before they answer and are not capped.
+  defaultMaxUnsettledPerRoute: "5"
+  # true: no EnvoyExtensionPolicy per priced route. Set it only when every
+  # Gateway listener that serves priced routes has its own fail-closed
+  # EnvoyExtensionPolicy to the filter (failOpen: false, the route-name
+  # attribute, allowModeOverride, messageTimeout of at least 12s), and the
+  # filter's refuseUnpricedRoutes covers those routes. It closes the moment
+  # when a new route's own policy replaces the listener's before Envoy has
+  # the filter it names, and the route is served unchecked. true or "t".
+  noRoutePolicies: false
   resources: {}
 
 # Adds prometheus.io/* scrape annotations to the pods.

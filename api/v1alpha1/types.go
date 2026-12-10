@@ -192,8 +192,8 @@ type Accept struct {
 type Scheme string
 
 type Settlement struct {
-	// Mode is async (respond, then settle; the default) or sync (hold the
-	// response until the payment has settled, up to 10s).
+	// Mode is sync (hold the response until the payment has settled, up to
+	// 10s; the default) or async (respond, then settle).
 	// +optional
 	// +kubebuilder:validation:Enum=async;sync
 	Mode string `json:"mode,omitempty"`

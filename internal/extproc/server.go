@@ -62,6 +62,9 @@ type Server struct {
 	redeliver    Redeliveries
 	redeliverTTL time.Duration
 	waiters      waiters // repeats waiting for a paid answer in flight
+	// schemes: other ways to pay, offered after the price table's.
+	schemes []Scheme
+	note    func(route *pricing.Route, url string) string
 }
 
 // Options configures a Server.
@@ -100,6 +103,15 @@ type Options struct {
 	// RedeliverWindow defaults to DefaultRedeliverWindow, at most
 	// MaxRedeliverWindow.
 	RedeliverWindow time.Duration
+	// Schemes are other ways to pay, each verifying and recording its own
+	// payments; their requirements follow the price table's in every 402.
+	// Their answers are not kept for redelivery.
+	Schemes []Scheme
+	// ChallengeNote, when set, returns a sentence added to the error of
+	// the 402 a request without a payment gets (route, request URL
+	// scheme://host/path); "" adds nothing. Payments and refusals are
+	// unaffected.
+	ChallengeNote func(route *pricing.Route, url string) string
 }
 
 func NewServer(table *pricing.Table, state payerstate.PayerState, o Options) *Server {
@@ -128,6 +140,8 @@ func NewServer(table *pricing.Table, state payerstate.PayerState, o Options) *Se
 	if s.redeliverTTL > MaxRedeliverWindow {
 		s.redeliverTTL = MaxRedeliverWindow
 	}
+	s.schemes = o.Schemes
+	s.note = o.ChallengeNote
 	s.table.Store(table)
 	return s
 }
@@ -172,9 +186,12 @@ type txn struct {
 	// keeping: the answer is being kept, and the mark goes when it is.
 	claimed, keeping bool
 	flightToken      string // this request's in-flight mark, so it removes only its own
+	// ext is a payment for one of Options.Schemes, on extNetwork.
+	ext        SchemePayment
+	extNetwork string
 }
 
-func (t *txn) paid() bool { return t.payment != nil || t.voucher != nil }
+func (t *txn) paid() bool { return t.payment != nil || t.voucher != nil || t.ext != nil }
 
 // Process handles one HTTP request's stream of processing messages.
 func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error {
@@ -307,6 +324,11 @@ func (s *Server) decide(ctx context.Context, t *txn, h *extprocv3.HttpHeaders, e
 		if len(missing) > 0 {
 			reason += "; missing required query parameter: " + strings.Join(missing, ", ") + " (a paid request without it is refused and not charged)"
 		}
+		if s.note != nil {
+			if n := s.note(route, resource.URL); n != "" {
+				reason += ". " + n
+			}
+		}
 		return s.challenge(route, resource, typev3.StatusCode_PaymentRequired, reason, "challenge"), metrics.DecisionChallenged
 	}
 	// A paid HEAD would be charged for headers only. Refused before its
@@ -323,6 +345,19 @@ func (s *Server) decide(ctx context.Context, t *txn, h *extprocv3.HttpHeaders, e
 		return s.challenge(route, resource, typev3.StatusCode_BadRequest, x402.ErrInvalidPayload, "malformed"), metrics.DecisionMalformed
 	}
 
+	if sch := s.schemeFor(payload.Accepted); sch != nil {
+		if len(missing) > 0 {
+			return missingParams(missing), "refused"
+		}
+		return s.decideScheme(ctx, t, hdr, route, resource, sch, &payload)
+	}
+	// Where a scheme is the only way to pay, the price table's offers are
+	// not accepted either.
+	if s.exclusive(route, resource.URL) {
+		s.log.Info("payment rejected", "route", route.Name, "network", payload.Accepted.Network, "reason", x402.ErrInvalidNetwork, "detail", "not offered at this host")
+		s.m.Rejection(route.Name, x402.ErrInvalidNetwork)
+		return s.challenge(route, resource, typev3.StatusCode_PaymentRequired, x402.ErrInvalidNetwork, "not offered at this host"), "refused"
+	}
 	// A batch refund never calls the upstream, so it needs no parameters:
 	// vouchers are checked for them once the refund flag is known.
 	if payload.Accepted.Scheme == x402.SchemeBatch {
@@ -333,6 +368,11 @@ func (s *Server) decide(ctx context.Context, t *txn, h *extprocv3.HttpHeaders, e
 	}
 
 	payment, verr := verify.Verify(ctx, &payload, route.Offers, s.now(), s.opts)
+	if verr != nil && verr.Reason == x402.ErrValidBefore {
+		if d := s.redeliverExpiring(ctx, &payload, route, hdr); d != nil {
+			return redeliverResponse(d), metrics.DecisionRedelivered
+		}
+	}
 	if verr != nil {
 		s.log.Info("payment rejected", "route", route.Name, "reason", verr.Reason, "detail", verr.Message)
 		s.m.Rejection(route.Name, verr.Reason)
@@ -533,6 +573,35 @@ func (s *Server) redelivered(ctx context.Context, route, key string) *Delivered 
 	return d
 }
 
+// redeliverExpiring serves a repeat that resends the very payment its kept
+// answer was charged to, when that payment has too little validity left to
+// be charged (or none). Clients sign for maxTimeoutSeconds and the filter
+// refuses the last MinRemaining of it, while the answer is kept for the
+// whole redelivery window: without this, a repeat after about half the
+// window got a 402. The payment is checked as usual except for its expiry;
+// only the charged nonce unlocks (a payment never used must have the
+// validity to be charged), and nothing is reserved or settled. The window
+// bounds how old a payment can be.
+func (s *Server) redeliverExpiring(ctx context.Context, payload *x402.PaymentPayload, route *pricing.Route, hdr map[string]string) *Delivered {
+	if s.redeliver == nil || hdr[":method"] != "GET" || !redeliverable(hdr) {
+		return nil
+	}
+	opts := s.opts
+	opts.IgnoreExpiry = true
+	payment, verr := verify.Verify(ctx, payload, route.Offers, s.now(), opts)
+	if verr != nil {
+		return nil
+	}
+	key := redeliveryKey(payment.Offer.Wire.Network, payment.Offer.Domain.VerifyingContract.Hex(), payment.Payer.Hex(),
+		route.Name, hdr[":method"], hdr[":authority"], hdr[":path"], hdr)
+	d := s.redelivered(ctx, route.Name, key)
+	if d == nil || d.Nonce != "0x"+hexEncode(payment.Auth.Nonce[:]) {
+		return nil
+	}
+	s.log.Info("paid answer redelivered to the payment it was charged to; not charged again", "route", route.Name, "payer", payment.Payer.Hex())
+	return d
+}
+
 // claimOrWait marks this request as in flight, or, when the same payer's
 // same request already is (a client that timed out and retried while the
 // first call is still being answered), waits for that answer to be kept and
@@ -714,6 +783,9 @@ func (s *Server) charge(ctx context.Context, t *txn, extend func(time.Duration),
 	if t.voucher != nil {
 		return s.commitVoucher(ctx, t), nil
 	}
+	if t.ext != nil {
+		return s.chargeScheme(ctx, t)
+	}
 
 	body, err := json.Marshal(settle.Job{
 		RequestID:    t.requestID,
@@ -806,6 +878,10 @@ func (s *Server) release(t *txn, why string) {
 	// The stream context may already be cancelled; releasing must still happen.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
+	if t.ext != nil {
+		s.releaseScheme(ctx, t, why)
+		return
+	}
 	if t.voucher != nil {
 		if err := s.channels.Release(ctx, t.hold); err != nil {
 			s.log.Error("voucher release failed", "route", t.route.Name, "payer", t.voucher.Config.Payer.Hex(), "err", err)
@@ -828,8 +904,13 @@ func (s *Server) release(t *txn, why string) {
 // for humans and for clients that read it there.
 func (s *Server) challenge(route *pricing.Route, res x402.ResourceInfo, code typev3.StatusCode, reason, details string) *extprocv3.ProcessingResponse {
 	pr := x402.PaymentRequired{X402Version: x402.Version, Error: reason, Resource: res}
-	for i := range route.Offers {
-		pr.Accepts = append(pr.Accepts, route.Offers[i].Wire)
+	if !s.exclusive(route, res.URL) {
+		for i := range route.Offers {
+			pr.Accepts = append(pr.Accepts, route.Offers[i].Wire)
+		}
+	}
+	for _, sch := range s.schemes {
+		pr.Accepts = append(pr.Accepts, sch.Requirements(route, res.URL)...)
 	}
 	if d := route.Discovery; d != nil && d.Publish {
 		pr.Extensions = map[string]json.RawMessage{x402.ExtensionBazaar: d.Bazaar}
