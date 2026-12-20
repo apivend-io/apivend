@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -669,8 +670,10 @@ func TestStatusConflictBlocksNothing(t *testing.T) {
 		}}).Build()
 	w := &world{t: t, c: c, r: &Reconciler{Client: c, Namespace: systemNS, RoutesConfigMap: "x402-routes",
 		ProvidersSecret: "x402-providers", FilterService: "x402-filter", FilterPort: 9002}}
-	if _, err := w.r.Reconcile(context.Background(), syncRequest); err == nil {
-		t.Fatal("the failed status write was not reported (no retry)")
+	// A conflict is retried in a moment, quietly: not an error (review
+	// 2026-12-20: they tripped the "price table not updating" alert).
+	if res, err := w.r.Reconcile(context.Background(), syncRequest); err != nil || res.RequeueAfter == 0 {
+		t.Fatalf("conflict: want a quiet retry, got %v %+v", err, res)
 	}
 	table := w.table()
 	for _, r := range []string{"search", "b"} {
@@ -771,5 +774,241 @@ func TestTableBudgetServingKeepTheirPlace(t *testing.T) {
 	w.accepted("prod", "c", false, "TableFull")
 	if rt := w.table().Match("h", "/", "httproute/prod/b/rule/0/match/0"); rt == nil {
 		t.Fatal("b lost its price")
+	}
+}
+
+const tablesNS = "x402-tables"
+
+func (w *world) configMap(ns, name string) (*corev1.ConfigMap, bool) {
+	var cm corev1.ConfigMap
+	if err := w.c.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: name}, &cm); err != nil {
+		return nil, false
+	}
+	return &cm, true
+}
+
+// mergedFromShards is what a filter reading the shards would serve.
+func (w *world) mergedFromShards() (*pricing.Table, []pricing.ShardStatus) {
+	w.t.Helper()
+	cm, ok := w.configMap(tablesNS, pricing.IndexName)
+	if !ok {
+		w.t.Fatal("no shard index")
+	}
+	idx, err := pricing.ParseIndex([]byte(cm.Data[pricing.IndexKey]))
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	cur := map[string][]byte{}
+	for _, s := range idx.Shards {
+		if sc, ok := w.configMap(tablesNS, pricing.ShardName(s.Namespace)); ok {
+			cur[s.Namespace] = []byte(sc.Data[pricing.ShardKey])
+		}
+	}
+	cfg, st := pricing.MergeShards(idx, cur, map[string]pricing.GoodShard{})
+	t, err := pricing.Build(cfg)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return t, st
+}
+
+// The shards and their index make up exactly the whole table, one shard
+// per namespace, and follow it as policies come and go.
+func TestShards(t *testing.T) {
+	w := newWorld(t, append(base(), httpRoute("prod", "b"), httpRoute("t-a", "x"), httpRoute("t-a", "y"),
+		policy("prod", "a", "search", t0), policy("t-a", "x", "x", t0.Add(time.Minute)),
+		policy("t-a", "y", "y", t0.Add(2*time.Minute)), policy("prod", "b", "b", t0.Add(3*time.Minute)))...)
+	w.r.TablesNamespace = tablesNS
+	w.reconcile()
+	whole := w.table()
+	merged, st := w.mergedFromShards()
+	if len(st) != 2 || merged.Len() != whole.Len() || whole.Len() != 4 {
+		t.Fatalf("shards %+v: %d routes, whole %d", st, merged.Len(), whole.Len())
+	}
+	for _, s := range st {
+		if s.State != "current" {
+			t.Fatalf("%+v", s)
+		}
+	}
+	for _, name := range []string{"prod/a", "prod/b", "t-a/x", "t-a/y"} {
+		if merged.Route(name) == nil {
+			t.Fatalf("%s missing from the shards", name)
+		}
+	}
+
+	// A refused route is refused in its namespace's shard too.
+	w.r.TableBytes = routeBytes(RouteConfigFor(policy("prod", "a", "search", t0))) * 3
+	w.reconcile()
+	merged, _ = w.mergedFromShards()
+	if !w.table().Refused("httproute/prod/b/rule/0") || !merged.Refused("httproute/prod/b/rule/0") || merged.Route("prod/b") != nil {
+		t.Fatal("refusal not in the shards")
+	}
+	w.r.TableBytes = 0
+
+	// A shard deleted behind the controller's back comes back.
+	sc, _ := w.configMap(tablesNS, pricing.ShardName("t-a"))
+	if err := w.c.Delete(context.Background(), sc); err != nil {
+		t.Fatal(err)
+	}
+	w.reconcile()
+	if _, ok := w.configMap(tablesNS, pricing.ShardName("t-a")); !ok {
+		t.Fatal("deleted shard not rewritten")
+	}
+
+	// A namespace without policies loses its shard, and the index its entry.
+	for _, n := range []string{"x", "y"} {
+		var p x402v1.PaymentPolicy
+		if err := w.c.Get(context.Background(), types.NamespacedName{Namespace: "t-a", Name: n}, &p); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.c.Delete(context.Background(), &p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.reconcile()
+	if _, ok := w.configMap(tablesNS, pricing.ShardName("t-a")); ok {
+		t.Fatal("shard of a namespace without policies kept")
+	}
+	if _, st := w.mergedFromShards(); len(st) != 1 || st[0].Namespace != "prod" {
+		t.Fatalf("index: %+v", st)
+	}
+	// The whole table is still written, alone in its object (release A).
+	if cm, _ := w.configMap(systemNS, "x402-routes"); cm.Data[RoutesKey] == "" || len(cm.Data) != 1 {
+		t.Fatalf("whole table: %v", cm.Data)
+	}
+
+	// Pruning touches only labelled shards: another object in the tables
+	// namespace, even one the controller manages, stays.
+	other := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: tablesNS, Name: "not-a-shard", Labels: map[string]string{managedByLabel: managedByValue}}}
+	if err := w.c.Create(context.Background(), other); err != nil {
+		t.Fatal(err)
+	}
+	w.reconcile()
+	if _, ok := w.configMap(tablesNS, "not-a-shard"); !ok {
+		t.Fatal("pruned an object that is not a shard")
+	}
+	if _, ok := w.configMap(tablesNS, pricing.IndexName); !ok {
+		t.Fatal("pruned the index")
+	}
+}
+
+// Without -tables-namespace nothing changes: no index, no shards.
+func TestNoShardsByDefault(t *testing.T) {
+	w := newWorld(t, append(base(), policy("prod", "a", "search", t0))...)
+	w.reconcile()
+	cm, _ := w.configMap(systemNS, "x402-routes")
+	if _, ok := w.configMap(tablesNS, pricing.IndexName); ok || len(cm.Data) != 1 {
+		t.Fatalf("data keys: %v", cm.Data)
+	}
+}
+
+// Shards only (release B): the shards price every route, and the whole
+// table holds a refusal for each priced route, so that an older reader
+// refuses them (503) instead of serving them free. Budgets are per shard.
+func TestShardsOnly(t *testing.T) {
+	w := newWorld(t, append(base(), httpRoute("prod", "b"), httpRoute("t-a", "x"),
+		policy("prod", "a", "search", t0), policy("t-a", "x", "x", t0.Add(time.Minute)), policy("prod", "b", "b", t0.Add(2*time.Minute)))...)
+	w.r.TablesNamespace, w.r.ShardsOnly = tablesNS, true
+	size := routeBytes(RouteConfigFor(policy("prod", "a", "search", t0)))
+	// Two routes of prod fit, t-a has its own room: with one budget for
+	// the whole table, the third route would not fit.
+	w.r.TableBytes = 2*size + size/2
+	w.reconcile()
+	for _, n := range [][2]string{{"prod", "a"}, {"prod", "b"}, {"t-a", "x"}} {
+		w.accepted(n[0], n[1], true, "Accepted")
+	}
+	merged, _ := w.mergedFromShards()
+	if merged.Len() != 3 {
+		t.Fatalf("shards price %d routes", merged.Len())
+	}
+	whole := w.table() // what an older filter reads
+	if whole.Len() != 0 {
+		t.Fatalf("whole table still prices %d routes", whole.Len())
+	}
+	for _, r := range []string{"httproute/prod/search/rule/0", "httproute/prod/b/rule/0", "httproute/t-a/x/rule/0"} {
+		if !whole.Refused(r) {
+			t.Fatalf("%s not refused in the whole table: an older reader would serve it free", r)
+		}
+	}
+	if cm, _ := w.configMap(tablesNS, pricing.IndexName); cm.Data[pricing.WholeKey] != "off" {
+		t.Fatalf("index: %v", cm.Data)
+	}
+	// Per shard: a third route of prod no longer fits prod's shard.
+	if err := w.c.Create(context.Background(), httpRoute("prod", "c")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.c.Create(context.Background(), policy("prod", "c", "c", t0.Add(3*time.Minute))); err != nil {
+		t.Fatal(err)
+	}
+	w.reconcile()
+	w.accepted("prod", "c", false, "TableFull")
+	if merged, _ := w.mergedFromShards(); !merged.Refused("httproute/prod/c/rule/0") {
+		t.Fatal("the route over the shard's budget is not refused")
+	}
+}
+
+// MaxRoutes caps the routes admitted in all; the rest are refused.
+func TestMaxRoutes(t *testing.T) {
+	w := newWorld(t, append(base(), httpRoute("prod", "b"), httpRoute("prod", "c"),
+		policy("prod", "a", "search", t0), policy("prod", "b", "b", t0.Add(time.Minute)), policy("prod", "c", "c", t0.Add(2*time.Minute)))...)
+	w.r.MaxRoutes = 2
+	w.reconcile()
+	w.accepted("prod", "a", true, "Accepted")
+	w.accepted("prod", "b", true, "Accepted")
+	w.accepted("prod", "c", false, "TableFull")
+	if !w.table().Refused("httproute/prod/c/rule/0") {
+		t.Fatal("the route over the cap is not refused")
+	}
+}
+
+func TestOnlyConflicts(t *testing.T) {
+	conflict := apierrors.NewConflict(schema.GroupResource{Resource: "paymentpolicies"}, "a", errors.New("modified"))
+	if !onlyConflicts(errors.Join(nil, errors.Join(conflict, nil), fmt.Errorf("shard t-a: %w", conflict))) {
+		t.Fatal("conflicts only")
+	}
+	if onlyConflicts(errors.Join(conflict, errors.New("refused"))) {
+		t.Fatal("a real error hidden behind a conflict")
+	}
+}
+
+// A shard that cannot be written leaves its own policies not Programmed (the
+// console then keeps their routes closed); other namespaces carry on.
+func TestShardNotWrittenNotProgrammed(t *testing.T) {
+	scheme := runtime.NewScheme()
+	clientgoscheme.AddToScheme(scheme)
+	x402v1.AddToScheme(scheme)
+	objs := append(base(), httpRoute("t-a", "x"), policy("prod", "a", "search", t0), policy("t-a", "x", "x", t0.Add(time.Minute)))
+	refuse := func(o client.Object) error {
+		if o.GetNamespace() == tablesNS && o.GetName() == pricing.ShardName("t-a") {
+			return errors.New("refused by the API server")
+		}
+		return nil
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
+		WithStatusSubresource(&x402v1.PaymentPolicy{}, &x402v1.SettlementProvider{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, cl client.WithWatch, o client.Object, opts ...client.CreateOption) error {
+				if err := refuse(o); err != nil {
+					return err
+				}
+				return cl.Create(ctx, o, opts...)
+			},
+			Update: func(ctx context.Context, cl client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
+				if err := refuse(o); err != nil {
+					return err
+				}
+				return cl.Update(ctx, o, opts...)
+			}}).Build()
+	w := &world{t: t, c: c, r: &Reconciler{Client: c, Namespace: systemNS, RoutesConfigMap: "x402-routes",
+		ProvidersSecret: "x402-providers", FilterService: "x402-filter", FilterPort: 9002,
+		TablesNamespace: tablesNS, ShardsOnly: true, MaxRoutes: 100}}
+	if _, err := w.r.Reconcile(context.Background(), syncRequest); err == nil {
+		t.Fatal("the failed shard write was not reported")
+	}
+	if p := w.condition("t-a", "x", x402v1.ConditionProgrammed); p == nil || p.Status != metav1.ConditionFalse || p.Reason != "ShardNotWritten" {
+		t.Fatalf("t-a/x Programmed: %+v", p)
+	}
+	if p := w.condition("prod", "a", x402v1.ConditionProgrammed); p == nil || p.Status != metav1.ConditionTrue {
+		t.Fatalf("prod/a Programmed: %+v", p)
 	}
 }

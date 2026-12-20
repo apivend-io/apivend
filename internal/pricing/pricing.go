@@ -38,6 +38,10 @@ type Config struct {
 	// PaymentPolicy exists but was rejected: the filter answers 503 there,
 	// never serves them free.
 	Refuse []string `json:"refuse,omitempty"`
+	// RefuseNamespaces lists namespaces whose every route is refused (503):
+	// set by the filter for a shard it cannot use (shards.go), never
+	// written by the controller.
+	RefuseNamespaces []string `json:"refuseNamespaces,omitempty"`
 }
 
 // BatchConfig: the receiver authorizer is our claim-signing key's address
@@ -195,7 +199,7 @@ func RequirableParam(name string) bool { return paramName.MatchString(name) }
 // Table is an immutable set of priced routes.
 type Table struct {
 	routes []*Route // longest prefix first
-	refuse []string
+	refuse []string // Envoy route name prefixes: httproute/<ns>/<name>/ or httproute/<ns>/
 }
 
 // Refused reports whether envoyRoute belongs to a route whose policy was
@@ -243,6 +247,12 @@ func Build(cfg Config) (*Table, error) {
 			return nil, fmt.Errorf("refuse[%d] %q: an Envoy route name prefix httproute/<namespace>/<name>/", i, p)
 		}
 		t.refuse = append(t.refuse, p)
+	}
+	for i, ns := range cfg.RefuseNamespaces {
+		if !namespaceName.MatchString(ns) {
+			return nil, fmt.Errorf("refuseNamespaces[%d] %q: a namespace name", i, ns)
+		}
+		t.refuse = append(t.refuse, "httproute/"+ns+"/")
 	}
 	names := map[string]struct{}{}
 	for i, rc := range cfg.Routes {

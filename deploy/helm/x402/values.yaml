@@ -123,6 +123,36 @@ controller:
 metrics:
   annotations: true
 
+# The price table in shards: one ConfigMap per namespace with priced
+# routes, in a namespace of their own, plus an index beside the whole
+# table. A ConfigMap holds at most 1 MiB, which a single table reaches at a
+# few hundred listed routes; shards do not. The controller writes both the
+# whole table and the shards. The filter compares them
+# (x402_table_shard_differences) and serves one: a shard it cannot use keeps
+# its last good version, or refuses its own namespace alone (503).
+tables:
+  # Write and compare shards. Needs controller and filter images that know
+  # -tables-namespace (0.10.0 or later): with older ones they do not start.
+  enabled: true
+  # Namespace of the shards and their index (only those, so the filter may
+  # read every ConfigMap there and nothing else). One release per
+  # namespace, never the release's own.
+  namespace: x402-tables
+  # Create that namespace with the release.
+  createNamespace: true
+  # What the filter serves: "whole" (the whole table, shards compared only)
+  # or "shards".
+  source: whole
+  # Also write the whole table (true), or only the shards (false: the whole
+  # table then holds only a refusal for every priced route, for older
+  # readers, and needs source "shards"). Each shard is then bounded by
+  # controller.tableBytes instead of the whole table.
+  wholeTable: true
+  # At most this many priced routes in all, what the filters hold in
+  # memory (about 1 MB of node memory each, measured with Envoy Gateway);
+  # the rest are rejected TableFull and answer 503. 0: no cap.
+  maxRoutes: 0
+
 # The public demo page (x402-demo).
 demo:
   enabled: false

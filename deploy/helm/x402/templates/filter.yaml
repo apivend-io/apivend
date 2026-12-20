@@ -78,6 +78,10 @@ spec:
             - -listen=:9002
             - -metrics=:9102
             - -config-configmap=x402-routes   # written by the controller
+            {{- if has (toString .Values.tables.enabled) (list "true" "t") }}
+            - -tables-namespace={{ .Values.tables.namespace }}
+            - -table-source={{ .Values.tables.source }}
+            {{- end }}
             - -min-validity-remaining={{ .Values.filter.minValidityRemaining }}
             - -chain-read-timeout={{ .Values.filter.chainReadTimeout }}
             - -credit-confirmations={{ .Values.filter.creditConfirmations }}

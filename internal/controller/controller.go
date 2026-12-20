@@ -105,6 +105,19 @@ type Reconciler struct {
 	// first while they fit; one that does not is rejected (TableFull or
 	// TooLarge) and its route answers 503, never free.
 	TableBytes int
+	// TablesNamespace, when set, also writes the price table in shards: one
+	// ConfigMap per namespace there (pricing.ShardName) and an index
+	// (pricing.IndexKey) beside the whole table, which is still written.
+	TablesNamespace string
+	// ShardsOnly (with TablesNamespace): the shards are the price table.
+	// TableBytes then bounds each namespace's shard, not the whole, and
+	// the ConfigMap that held the whole table holds only a refusal for
+	// every priced route, so that a reader that still looks there (an
+	// older filter) refuses them instead of serving them free.
+	ShardsOnly bool
+	// MaxRoutes caps the routes admitted in all (0: no cap): what the
+	// gateway holds in memory. The routes over it are refused TableFull.
+	MaxRoutes int
 }
 
 // DefaultTableBytes leaves room under the 1 MiB ConfigMap limit for the
@@ -126,7 +139,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return []reconcile.Request{syncRequest}
 	})
 	ownNamespace := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
-		if o.GetNamespace() != r.Namespace {
+		if o.GetNamespace() != r.Namespace && (r.TablesNamespace == "" || o.GetNamespace() != r.TablesNamespace) {
 			return nil
 		}
 		return []reconcile.Request{syncRequest}
@@ -164,7 +177,27 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	}
 	// A provider whose status could not be written is still known: the
 	// price table must not wait for it (review 2026-12-19).
-	return reconcile.Result{}, errors.Join(err, r.syncPolicies(ctx, providerNames))
+	err = errors.Join(err, r.syncPolicies(ctx, providerNames))
+	if err != nil && onlyConflicts(err) {
+		// A seller's edit met our status write: try again in a moment,
+		// without an error (it is not a failure; review 2026-12-20).
+		return reconcile.Result{RequeueAfter: time.Second}, nil
+	}
+	return reconcile.Result{}, err
+}
+
+// onlyConflicts reports whether every error joined in err is a version
+// conflict (the object changed since it was read).
+func onlyConflicts(err error) bool {
+	if j, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, e := range j.Unwrap() {
+			if e != nil && !onlyConflicts(e) {
+				return false
+			}
+		}
+		return true
+	}
+	return apierrors.IsConflict(err)
 }
 
 // ---- SettlementProviders -> Secret
@@ -280,7 +313,14 @@ func (r *Reconciler) syncPolicies(ctx context.Context, providers map[string]bool
 	if budget <= 0 {
 		budget = DefaultTableBytes
 	}
-	used := 0
+	used := map[string]int{} // by budget: the whole table, or each namespace's shard
+	budgetOf := func(ns string) string {
+		if r.ShardsOnly {
+			return ns
+		}
+		return ""
+	}
+	admitted := 0
 	for i := range list.Items {
 		p := &list.Items[i]
 		rc, reason, err := r.acceptPolicy(ctx, p, providers, claimed)
@@ -292,18 +332,27 @@ func (r *Reconciler) syncPolicies(ctx context.Context, providers map[string]bool
 			// serving keep their place, and the one that does not fit is
 			// refused alone instead of freezing the table for every policy.
 			size := routeBytes(rc)
+			b := budgetOf(p.Namespace)
 			switch {
 			case size > MaxRouteBytes:
 				reason = &metav1.Condition{Type: x402v1.ConditionAccepted, Status: metav1.ConditionFalse, Reason: "TooLarge",
 					Message: fmt.Sprintf("this route takes %d bytes in the price table, over the %d allowed: shorten its discovery description, examples or schemas", size, MaxRouteBytes)}
-			case used+size > budget:
+			case used[b]+size > budget:
+				what := "the price table is full"
+				if r.ShardsOnly {
+					what = "this namespace's price table is full"
+				}
 				reason = &metav1.Condition{Type: x402v1.ConditionAccepted, Status: metav1.ConditionFalse, Reason: "TableFull",
-					Message: fmt.Sprintf("the price table is full (%d of %d bytes used): this route answers 503 until room is made", used, budget)}
+					Message: fmt.Sprintf("%s (%d of %d bytes used): this route answers 503 until room is made", what, used[b], budget)}
+			case r.MaxRoutes > 0 && admitted >= r.MaxRoutes:
+				reason = &metav1.Condition{Type: x402v1.ConditionAccepted, Status: metav1.ConditionFalse, Reason: "TableFull",
+					Message: fmt.Sprintf("the gateway holds at most %d priced routes: this route answers 503 until room is made", r.MaxRoutes)}
 			}
 			if reason != nil {
 				delete(claimed, p.Namespace+"/"+p.Spec.TargetRef.Name)
 			} else {
-				used += size
+				used[b] += size
+				admitted++
 			}
 		}
 		if reason != nil {
@@ -312,6 +361,11 @@ func (r *Reconciler) syncPolicies(ctx context.Context, providers map[string]bool
 			// free, unless another policy prices it.
 			if ref := p.Spec.TargetRef; reason.Reason != "Conflicted" && ref.Group == httpRouteGVK.Group && ref.Kind == httpRouteGVK.Kind {
 				refused = append(refused, p)
+				if r.ShardsOnly {
+					// Its refusal goes into the same shard: counted, so
+					// that the shard never outgrows the object limit.
+					used[budgetOf(p.Namespace)] += len(refusePrefix(p)) + 8
+				}
 			}
 			continue
 		}
@@ -328,9 +382,47 @@ func (r *Reconciler) syncPolicies(ctx context.Context, providers map[string]bool
 			cfg.Refuse = append(cfg.Refuse, refusePrefix(p))
 		}
 	}
-	raw, err := yaml.Marshal(cfg)
+	whole := cfg
+	if r.ShardsOnly && r.TablesNamespace != "" {
+		// Only refusals: every priced route, and those refused anyway.
+		whole = pricing.Config{Refuse: append([]string{}, cfg.Refuse...)}
+		for _, a := range accepted {
+			if validTargetName(a.policy.Spec.TargetRef.Name) {
+				whole.Refuse = append(whole.Refuse, refusePrefix(a.policy))
+			}
+		}
+	}
+	raw, err := yaml.Marshal(whole)
 	if err != nil {
 		return err
+	}
+	// From here on, one object's failure (a status conflict, a refused
+	// create) is collected and retried with the next reconcile; it never
+	// stops the others (review 2026-12-19).
+	var errs []error
+	var unwritten map[string]bool // namespaces whose shard was not written
+	indexUnwritten := false
+	if r.TablesNamespace != "" {
+		// Shards first, then the index that names them (filters use a shard
+		// only once the index names its version), then shards the index no
+		// longer names. The whole table below is written either way.
+		idx, failed, err := r.writeShards(ctx, cfg)
+		unwritten = failed
+		errs = append(errs, err)
+		ib, err := yaml.Marshal(idx)
+		if err != nil {
+			return err
+		}
+		mode := "on"
+		if r.ShardsOnly {
+			mode = "off"
+		}
+		if err := r.writeTableObject(ctx, pricing.IndexName, "index", map[string]string{pricing.IndexKey: string(ib), pricing.WholeKey: mode}); err != nil {
+			errs = append(errs, fmt.Errorf("shard index: %w", err))
+			indexUnwritten = true
+		} else {
+			errs = append(errs, r.pruneShards(ctx, idx))
+		}
 	}
 	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: r.RoutesConfigMap, Namespace: r.Namespace}}
 	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, cm, func() error {
@@ -338,13 +430,12 @@ func (r *Reconciler) syncPolicies(ctx context.Context, providers map[string]bool
 		cm.Data = map[string]string{RoutesKey: string(raw)}
 		return nil
 	}); err != nil {
-		return err
+		if !r.ShardsOnly || r.TablesNamespace == "" {
+			return err
+		}
+		// Only refusals for older readers: the shards price the routes.
+		errs = append(errs, fmt.Errorf("whole table (refusals only): %w", err))
 	}
-
-	// From here on, one object's failure (a status conflict, a refused
-	// create) is collected and retried with the next reconcile; it never
-	// stops the others (review 2026-12-19).
-	var errs []error
 	for _, rj := range rejected {
 		errs = append(errs, r.setPolicyConditions(ctx, rj.policy, rj.reason, metav1.Condition{
 			Type: x402v1.ConditionProgrammed, Status: metav1.ConditionFalse, Reason: "NotAccepted",
@@ -412,6 +503,17 @@ func (r *Reconciler) syncPolicies(ctx context.Context, providers map[string]bool
 					errs = append(errs, err)
 				}
 			}
+		}
+		// Filters that read the shards do not have this price until its
+		// shard and the index are written: say so (the console waits for
+		// Programmed before it opens a route; review 2026-12-20).
+		switch {
+		case unwritten[a.policy.Namespace]:
+			programmed = metav1.Condition{Type: x402v1.ConditionProgrammed, Status: metav1.ConditionFalse, Reason: "ShardNotWritten",
+				Message: "this namespace's price table shard could not be written, retrying"}
+		case indexUnwritten:
+			programmed = metav1.Condition{Type: x402v1.ConditionProgrammed, Status: metav1.ConditionFalse, Reason: "IndexNotWritten",
+				Message: "the price table's shard index could not be written, retrying"}
 		}
 		acceptedCond := metav1.Condition{Type: x402v1.ConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", Message: "policy is valid"}
 		errs = append(errs, r.setPolicyConditions(ctx, a.policy, acceptedCond, programmed))
@@ -914,6 +1016,100 @@ func (r *Reconciler) syncReferenceGrants(ctx context.Context, namespaces map[str
 // CRDs are not installed.
 func isGatewayMissing(err error) bool {
 	return meta.IsNoMatchError(err) || apierrors.IsNotFound(err) && strings.Contains(err.Error(), "the server could not find the requested resource")
+}
+
+// writeShards writes cfg as one shard per namespace into TablesNamespace and
+// returns the index naming them. Each shard is checked as the filter will
+// read it before it is written; one that fails (a bug of ours) is not
+// written, and the index still names the version meant, so filters keep the
+// last good one or refuse that namespace alone. A write that fails is
+// retried with the next reconcile, likewise without affecting the others.
+func (r *Reconciler) writeShards(ctx context.Context, cfg pricing.Config) (pricing.Index, map[string]bool, error) {
+	failed := map[string]bool{}
+	shards := map[string]*pricing.Config{}
+	shard := func(ns string) *pricing.Config {
+		if shards[ns] == nil {
+			shards[ns] = &pricing.Config{Routes: []pricing.RouteConfig{}}
+		}
+		return shards[ns]
+	}
+	for _, rc := range cfg.Routes {
+		ns, _, _ := strings.Cut(rc.Name, "/")
+		shard(ns).Routes = append(shard(ns).Routes, rc)
+	}
+	for _, p := range cfg.Refuse {
+		parts := strings.Split(p, "/") // httproute/<ns>/<name>/
+		shard(parts[1]).Refuse = append(shard(parts[1]).Refuse, p)
+	}
+	namespaces := make([]string, 0, len(shards))
+	for ns := range shards {
+		namespaces = append(namespaces, ns)
+	}
+	sort.Strings(namespaces)
+	idx := pricing.Index{Batch: cfg.Batch, Shards: []pricing.ShardRef{}}
+	var errs []error
+	for _, ns := range namespaces {
+		raw, err := yaml.Marshal(shards[ns])
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		idx.Shards = append(idx.Shards, pricing.ShardRef{Namespace: ns, SHA256: pricing.ShardHash(raw)})
+		if len(raw) > maxShardBytes {
+			failed[ns] = true
+			errs = append(errs, fmt.Errorf("shard %s not written: %d bytes, over the %d an object may take", ns, len(raw), maxShardBytes))
+			continue
+		}
+		if _, err := pricing.ParseShard(ns, raw, cfg.Batch); err != nil {
+			failed[ns] = true
+			errs = append(errs, fmt.Errorf("shard %s not written: %w", ns, err))
+			continue
+		}
+		if err := r.writeTableObject(ctx, pricing.ShardName(ns), "shard", map[string]string{pricing.ShardKey: string(raw)}); err != nil {
+			failed[ns] = true
+			errs = append(errs, fmt.Errorf("shard %s: %w", ns, err))
+		}
+	}
+	return idx, failed, errors.Join(errs...)
+}
+
+// maxShardBytes keeps a shard under the API server's 1 MiB object limit,
+// with room for the object's metadata.
+const maxShardBytes = 1000 << 10
+
+// writeTableObject writes one ConfigMap of the sharded table.
+func (r *Reconciler) writeTableObject(ctx context.Context, name, role string, data map[string]string) error {
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: r.TablesNamespace}}
+	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, cm, func() error {
+		setManaged(cm)
+		cm.Labels[pricing.TableLabel] = role
+		cm.Data = data
+		return nil
+	})
+	return err
+}
+
+// pruneShards deletes the shards in TablesNamespace that idx does not name:
+// only objects labelled as shards, never anything else.
+func (r *Reconciler) pruneShards(ctx context.Context, idx pricing.Index) error {
+	var list corev1.ConfigMapList
+	if err := r.List(ctx, &list, client.InNamespace(r.TablesNamespace),
+		client.MatchingLabels{managedByLabel: managedByValue, pricing.TableLabel: "shard"}); err != nil {
+		return err
+	}
+	keep := map[string]bool{}
+	for _, s := range idx.Shards {
+		keep[pricing.ShardName(s.Namespace)] = true
+	}
+	var errs []error
+	for i := range list.Items {
+		if cm := &list.Items[i]; !keep[cm.Name] && strings.HasPrefix(cm.Name, "routes-") {
+			if err := r.Delete(ctx, cm); err != nil && !apierrors.IsNotFound(err) {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func setManaged(o client.Object) {

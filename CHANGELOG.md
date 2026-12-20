@@ -1,5 +1,82 @@
 # Changelog
 
+## v0.10.0
+
+The price table in shards. Until now the controller wrote every priced
+route into one ConfigMap, and Kubernetes refuses any object over 1 MiB:
+a few hundred routes with discovery data. v0.9.0 made that limit fail
+closed. This release removes it.
+
+### Added
+
+- **Shards** (chart `tables.enabled`, default on; controller and filter
+  `-tables-namespace`). The controller writes one ConfigMap per namespace
+  with priced routes, plus an index naming each shard's SHA-256, in a
+  namespace of their own (chart `tables.namespace`, default `x402-tables`,
+  created with the release; the filter and the demo may read ConfigMaps
+  there and nowhere else).
+- **One bad shard never blocks the rest.**
+  - A shard may hold only its own namespace's routes and refusals, matched
+    only by Envoy route name.
+  - A shard that is missing, invalid or not the version the index names
+    keeps its last good version for the routes it knows; any other route
+    of that namespace answers 503.
+  - With no good version at all, that namespace alone answers 503.
+  - Every other namespace keeps serving, at start and at run time.
+  - The new `pricing.Config.RefuseNamespaces` carries these refusals.
+- **The filter compares, then serves** (`-table-source`, chart
+  `tables.source`: `whole` or `shards`). While the controller also writes
+  the whole table, the filter compares the two route by route and reports
+  any difference (`x402_table_shard_differences`, `x402_table_shards`, and
+  a log line once a difference or a refused shard has lasted 30 seconds).
+- **Shards only** (controller `-shards-only`, chart `tables.wholeTable:
+  false`). The shards are the price table, and `-table-bytes` bounds each
+  namespace's shard instead of the whole table. The ConfigMap that held
+  the whole table keeps only a refusal for every priced route, so a filter
+  from before this release refuses those routes (503) instead of serving
+  them free. Needs `tables.source: shards` and a route cap.
+- **A route cap** (controller `-max-routes`, chart `tables.maxRoutes`): at
+  most this many priced routes in all, which is what the filters hold in
+  memory. The rest are rejected `TableFull` and answer 503.
+- A shard or index that cannot be written keeps that namespace's policies
+  at `Programmed=False` (`ShardNotWritten`, `IndexNotWritten`).
+- `internal/tablewatch`, the sharded table reader, shared by the filter
+  and the demo; `kubewatch.ConfigMaps` (a namespace's ConfigMaps).
+- The demo reads its prices from the shards once the whole table is off.
+
+### Changed
+
+- **A version conflict on a status write is retried after a second, not
+  reported as an error.** It happens when an edit and the controller's
+  status write cross. Before, quick successive edits filled the
+  controller's log with errors.
+- The `-table-bytes` help text says what v0.9.0 does: policies already
+  serving keep their place, then oldest first.
+
+### Upgrading
+
+Upgrade in two steps, as we did:
+
+1. **Install v0.10.0.** Shards are written and compared, and the whole
+   table still serves (`tables.source: whole`, `tables.wholeTable: true`).
+   Wait for `x402_table_shard_differences` to stay 0 while routes change.
+2. **Serve the shards, then write only them:**
+
+   ```yaml
+   tables:
+     source: shards
+     wholeTable: false
+     maxRoutes: 1500   # what your nodes hold: we measured about 1 MB of node memory per route with Envoy Gateway
+   ```
+
+   To switch back, set `wholeTable: true`; the whole table is written
+   again within seconds.
+
+`-tables-namespace`, `-table-source`, `-shards-only` and `-max-routes` are
+new flags: with an image older than v0.10.0 the filter and controller do
+not start. Upgrade the chart and the images together, and leave the
+`tables` values out before going back to an older image.
+
 ## v0.9.0
 
 This release comes from a load test and a security review of the

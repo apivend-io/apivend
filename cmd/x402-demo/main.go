@@ -22,6 +22,7 @@ import (
 	"apivend.io/apivend/internal/demo"
 	"apivend.io/apivend/internal/kubewatch"
 	"apivend.io/apivend/internal/pricing"
+	"apivend.io/apivend/internal/tablewatch"
 )
 
 type listFlag []string
@@ -41,6 +42,7 @@ func main() {
 	probeVia := flag.String("probe-via", "", "send the route check here (e.g. the gateway's in-cluster Service URL) with the public host as Host, instead of to the public URL")
 	ownPayers := flag.String("own-payers", "", "comma-separated addresses of the operator's own test wallets: their receipts are labelled and the page counts payers other than them")
 	priceCM := flag.String("price-configmap", "", "read route prices from this ConfigMap (the controller's x402-routes, key routes.yaml) in the pod's namespace, instead of checking each route over HTTP")
+	tablesNS := flag.String("tables-namespace", "", "with -price-configmap: read the prices from the price table's shards in this namespace (the controller's -tables-namespace), as the filter does")
 	flag.Parse()
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 
@@ -51,7 +53,7 @@ func main() {
 		}
 	}
 	if *priceCM != "" {
-		prices, err := watchPrices(log, *priceCM)
+		prices, err := watchPrices(log, *priceCM, *tablesNS)
 		if err != nil {
 			log.Error("price table", "err", err)
 			os.Exit(1)
@@ -129,10 +131,22 @@ func main() {
 // watchPrices follows the price table through the Kubernetes API. A missing
 // or invalid table shows every route as free (unpriced) or keeps the last good
 // one: the page never shows a price the gateway would not charge.
-func watchPrices(log *slog.Logger, name string) (func() *pricing.Table, error) {
+func watchPrices(log *slog.Logger, name, tablesNS string) (func() *pricing.Table, error) {
 	ns := kubewatch.PodNamespace()
 	if ns == "" {
 		return nil, fmt.Errorf("-price-configmap needs POD_NAMESPACE (run in a pod)")
+	}
+	if tablesNS != "" {
+		// The table the gateway prices from: its shards (the whole table
+		// may be only refusals once the controller stops writing it).
+		var current atomic.Pointer[pricing.Table]
+		st, err := tablewatch.Start(context.Background(), log, ns, name, "routes.yaml", tablesNS, true, nil)
+		if err != nil {
+			return nil, err
+		}
+		current.Store(st.Initial)
+		st.Follow(func(t *pricing.Table) { current.Store(t) })
+		return current.Load, nil
 	}
 	client, err := kubewatch.Client()
 	if err != nil {

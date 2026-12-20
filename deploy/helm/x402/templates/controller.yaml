@@ -119,6 +119,15 @@ spec:
             {{- if has (toString .Values.controller.noRoutePolicies) (list "true" "t") }}
             - -no-route-policies
             {{- end }}
+            {{- if has (toString .Values.tables.enabled) (list "true" "t") }}
+            - -tables-namespace={{ .Values.tables.namespace }}
+            {{- if has (toString .Values.tables.wholeTable) (list "false" "f") }}
+            - -shards-only
+            {{- end }}
+            {{- end }}
+            {{- with .Values.tables.maxRoutes }}
+            - -max-routes={{ . }}
+            {{- end }}
             {{- with .Values.controller.batch.receiverAuthorizer }}
             - -batch-receiver-authorizer={{ . }}
             - -batch-withdraw-delay={{ $.Values.controller.batch.withdrawDelay }}

@@ -49,6 +49,8 @@ type Filter struct {
 	syncWait   *prometheus.HistogramVec
 	answers    *prometheus.CounterVec
 	answerHold *prometheus.HistogramVec
+	shards     *prometheus.GaugeVec
+	shardDiffs prometheus.Gauge
 }
 
 func NewFilter() *Filter {
@@ -87,8 +89,25 @@ func NewFilter() *Filter {
 		Help:    "What the answer check adds to a checked answer's first byte: body_wait (from the answer's headers until its body had reached the gateway) and check (the check itself).",
 		Buckets: []float64{.0005, .001, .0025, .005, .01, .025, .05, .1, .25, .5, 1, 2.5},
 	}, []string{"part"})
-	f.Registry.MustRegister(f.requests, f.rejections, f.duration, f.chainReads, f.syncWait, f.answers, f.answerHold)
+	f.shards = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "x402_table_shards",
+		Help: "Price table shards by state: current, stale (its last good version serves) or refused (its namespace answers 503).",
+	}, []string{"state"})
+	f.shardDiffs = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "x402_table_shard_differences",
+		Help: "Routes and refusals that differ between the whole price table and the one its shards make up (0 when they agree).",
+	})
+	f.Registry.MustRegister(f.requests, f.rejections, f.duration, f.chainReads, f.syncWait, f.answers, f.answerHold, f.shards, f.shardDiffs)
 	return f
+}
+
+// TableShards records the price table shards' states and how many routes
+// they disagree with the whole table on.
+func (f *Filter) TableShards(states map[string]int, differences int) {
+	for s, n := range states {
+		f.shards.WithLabelValues(s).Set(float64(n))
+	}
+	f.shardDiffs.Set(float64(differences))
 }
 
 // Request counts one decision on a priced route.

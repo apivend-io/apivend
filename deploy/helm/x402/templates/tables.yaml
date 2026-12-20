@@ -1,0 +1,116 @@
+{{- if has (toString .Values.tables.enabled) (list "true" "t") }}
+{{- with .Values.tables.namespace }}
+{{- if not (has $.Values.tables.source (list "whole" "shards")) }}
+{{- fail "tables.source: whole or shards" }}
+{{- end }}
+{{- if eq . $.Release.Namespace }}
+{{- fail "tables.namespace: a namespace of its own, not the release's" }}
+{{- end }}
+{{- if has (toString $.Values.tables.wholeTable) (list "false" "f") }}
+{{- if ne $.Values.tables.source "shards" }}
+{{- fail "tables.wholeTable false needs tables.source shards" }}
+{{- end }}
+{{- if not (gt (int $.Values.tables.maxRoutes) 0) }}
+{{- fail "tables.wholeTable false needs tables.maxRoutes (the total is otherwise unbounded)" }}
+{{- end }}
+{{- end }}
+{{- if $.Values.tables.createNamespace }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ . }}
+  labels:
+    {{- include "x402.labels" $ | nindent 4 }}
+---
+{{- end }}
+# Only price table shards live here: the controller writes them, the filter
+# reads them.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $.Release.Namespace }}-x402-filter
+  namespace: {{ . }}
+  labels:
+    {{- include "x402.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $.Release.Namespace }}-x402-filter
+  namespace: {{ . }}
+  labels:
+    {{- include "x402.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $.Release.Namespace }}-x402-filter
+subjects:
+  - kind: ServiceAccount
+    name: x402-filter
+    namespace: {{ $.Release.Namespace }}
+{{- if and $.Values.demo.enabled $.Values.demo.priceTable }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $.Release.Namespace }}-x402-demo
+  namespace: {{ . }}
+  labels:
+    {{- include "x402.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $.Release.Namespace }}-x402-demo
+  namespace: {{ . }}
+  labels:
+    {{- include "x402.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $.Release.Namespace }}-x402-demo
+subjects:
+  - kind: ServiceAccount
+    name: x402-demo
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- if $.Values.controller.enabled }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $.Release.Namespace }}-x402-controller
+  namespace: {{ . }}
+  labels:
+    {{- include "x402.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $.Release.Namespace }}-x402-controller
+  namespace: {{ . }}
+  labels:
+    {{- include "x402.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $.Release.Namespace }}-x402-controller
+subjects:
+  - kind: ServiceAccount
+    name: x402-controller
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- end }}
+{{- end }}

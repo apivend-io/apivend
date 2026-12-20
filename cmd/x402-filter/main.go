@@ -27,6 +27,7 @@ import (
 	"apivend.io/apivend/internal/extproc"
 	"apivend.io/apivend/internal/metrics"
 	"apivend.io/apivend/internal/pricing"
+	"apivend.io/apivend/internal/tablewatch"
 	"apivend.io/apivend/internal/verify"
 )
 
@@ -37,6 +38,8 @@ func main() {
 		configMap       = flag.String("config-configmap", "", "read the price table from this ConfigMap through the Kubernetes API instead of -config, so every replica sees a change within about a second (a mounted ConfigMap takes up to a minute, at a different moment in each pod)")
 		configKey       = flag.String("config-configmap-key", "routes.yaml", "key of the price table in -config-configmap")
 		configNS        = flag.String("config-namespace", "", "namespace of -config-configmap; default env POD_NAMESPACE, then the pod's own namespace")
+		tablesNS        = flag.String("tables-namespace", "", "with -config-configmap: also read the price table's shards from this namespace (the controller's -tables-namespace) and compare them with the whole table")
+		tableSource     = flag.String("table-source", "whole", "with -tables-namespace: serve the whole table (whole) or the one its shards make up (shards); a shard that cannot be used keeps its last good version or refuses its own namespace alone")
 		answerCheck     = flag.String("answer-check", "enforce", "what to do with a paid 2xx answer before charging: enforce (an unusable answer is not charged; the buyer gets 503), watch (check it and count the verdict, charge anyway) or off (charge on the headers). watch and enforce need Envoy's ext_proc config to allow mode override")
 		redeliverWindow = flag.Duration("redeliver-window", envDuration("X402_REDELIVER_WINDOW", extproc.DefaultRedeliverWindow), "(env X402_REDELIVER_WINDOW) keep each paid GET answer the answer check held this long: the same payer repeating the same request with a new payment gets it again and is not charged twice (a dropped connection). At most 1h; 0 disables. Needs -answer-check watch or enforce")
 		answerMax       = flag.Int("answer-check-max-bytes", extproc.DefaultAnswerMaxBytes, "answers larger than this are charged unchecked")
@@ -64,15 +67,27 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	m := metrics.NewFilter()
 	var table *pricing.Table
-	var tables *configMapTables
-	if *configMap != "" {
-		var err error
-		if tables, err = startConfigMapTables(ctx, log, *configNS, *configMap, *configKey); err != nil {
+	var follow func(func(*pricing.Table))
+	if *tableSource != "whole" && *tableSource != "shards" {
+		log.Error("-table-source: whole or shards", "got", *tableSource)
+		os.Exit(1)
+	}
+	if *configMap != "" && *tablesNS != "" {
+		st, err := tablewatch.Start(ctx, log, *configNS, *configMap, *configKey, *tablesNS, *tableSource == "shards", m.TableShards)
+		if err != nil {
+			log.Error("watch price table ConfigMap and shards", "err", err)
+			os.Exit(1)
+		}
+		follow, table = st.Follow, st.Initial
+	} else if *configMap != "" {
+		ct, err := startConfigMapTables(ctx, log, *configNS, *configMap, *configKey)
+		if err != nil {
 			log.Error("watch price table ConfigMap", "err", err)
 			os.Exit(1)
 		}
-		table = tables.initial
+		follow, table = ct.follow, ct.initial
 	} else {
 		var err error
 		table, err = pricing.Load(*configPath)
@@ -86,7 +101,6 @@ func main() {
 		}
 	}
 
-	m := metrics.NewFilter()
 	var state payerstate.PayerState
 	var stateRedis redis.UniversalClient // batch-settlement channels live next to payer state
 	watchState := func(context.Context) {}
@@ -261,8 +275,8 @@ func main() {
 
 	// The price table is reloaded when the ConfigMap or the file changes (or
 	// on SIGHUP for the file). A bad table keeps the current one.
-	if tables != nil {
-		tables.follow(srv.SetTable)
+	if follow != nil {
+		follow(srv.SetTable)
 	} else {
 		watchConfigFile(ctx, log, srv, *configPath, *reloadEvery)
 	}

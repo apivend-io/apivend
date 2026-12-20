@@ -80,6 +80,12 @@ spec:
             {{- end }}
             {{- if .Values.demo.priceTable }}
             - -price-configmap=x402-routes
+            {{- /* Only once the shards are the price table: the flag needs a
+                 release B image, and before that the whole table is the
+                 one the filter may serve (review 2026-12-20). */}}
+            {{- if and (has (toString .Values.tables.enabled) (list "true" "t")) (has (toString .Values.tables.wholeTable) (list "false" "f")) }}
+            - -tables-namespace={{ .Values.tables.namespace }}
+            {{- end }}
             {{- end }}
             {{- with .Values.demo.routes }}
             - {{ printf "-routes-json=%s" (toJson .) | quote }}
