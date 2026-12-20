@@ -86,7 +86,7 @@ On Kubernetes with Envoy Gateway, the Helm chart installs the filter, the
 settler and the controller:
 
 ```sh
-helm install x402 oci://ghcr.io/apivend-io/charts/x402 --version 0.8.0 \
+helm install x402 oci://ghcr.io/apivend-io/charts/x402 --version 0.9.0 \
   -n x402-system --create-namespace \
   --set redis.url=redis://redis.x402-system.svc:6379/0
 ```

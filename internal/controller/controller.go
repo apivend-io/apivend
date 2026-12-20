@@ -22,6 +22,8 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -96,7 +98,21 @@ type Reconciler struct {
 	// fail-closed policy of their own, with a message timeout covering sync
 	// routes; otherwise priced routes would be served free.
 	NoRoutePolicies bool
+	// TableBytes is how much of the price table the routes may take (0:
+	// DefaultTableBytes). Kubernetes refuses a ConfigMap over 1 MiB, and
+	// a table that cannot be written stops every policy's change, not
+	// only the one that made it too big. So policies are admitted oldest
+	// first while they fit; one that does not is rejected (TableFull or
+	// TooLarge) and its route answers 503, never free.
+	TableBytes int
 }
+
+// DefaultTableBytes leaves room under the 1 MiB ConfigMap limit for the
+// refused routes' prefixes and the batch terms.
+const DefaultTableBytes = 900 << 10
+
+// MaxRouteBytes is the most one route may take in the price table.
+const MaxRouteBytes = 64 << 10
 
 // DefaultMessageTimeout is Reconciler.MessageTimeout when unset.
 const DefaultMessageTimeout = time.Second
@@ -143,10 +159,12 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 // Reconcile renders the whole configuration.
 func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.Result, error) {
 	providerNames, err := r.syncProviders(ctx)
-	if err != nil {
+	if providerNames == nil {
 		return reconcile.Result{}, err
 	}
-	return reconcile.Result{}, r.syncPolicies(ctx, providerNames)
+	// A provider whose status could not be written is still known: the
+	// price table must not wait for it (review 2026-12-19).
+	return reconcile.Result{}, errors.Join(err, r.syncPolicies(ctx, providerNames))
 }
 
 // ---- SettlementProviders -> Secret
@@ -160,6 +178,7 @@ func (r *Reconciler) syncProviders(ctx context.Context) (map[string]bool, error)
 
 	var cfg settle.ProvidersConfig
 	accepted := map[string]bool{}
+	var conds []func() error
 	for i := range list.Items {
 		sp := &list.Items[i]
 		pc, err := r.providerConfig(ctx, sp)
@@ -174,9 +193,7 @@ func (r *Reconciler) syncProviders(ctx context.Context) (map[string]bool, error)
 			cfg.Providers = append(cfg.Providers, pc)
 			accepted[sp.Name] = true
 		}
-		if err := r.setProviderCondition(ctx, sp, cond); err != nil {
-			return nil, err
-		}
+		conds = append(conds, func() error { return r.setProviderCondition(ctx, sp, cond) })
 	}
 
 	raw, err := yaml.Marshal(cfg)
@@ -184,12 +201,20 @@ func (r *Reconciler) syncProviders(ctx context.Context) (map[string]bool, error)
 		return nil, err
 	}
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: r.ProvidersSecret, Namespace: r.Namespace}}
-	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, secret, func() error {
+	if _, err = controllerutil.CreateOrUpdate(ctx, r.Client, secret, func() error {
 		setManaged(secret)
 		secret.Data = map[string][]byte{ProvidersKey: raw}
 		return nil
-	})
-	return accepted, err
+	}); err != nil {
+		return nil, err
+	}
+	// Statuses last, each on its own: a conflict on one is retried with
+	// the next reconcile and holds up nothing else.
+	var errs []error
+	for _, set := range conds {
+		errs = append(errs, set())
+	}
+	return accepted, errors.Join(errs...)
 }
 
 func (r *Reconciler) providerConfig(ctx context.Context, sp *x402v1.SettlementProvider) (settle.ProviderConfig, error) {
@@ -233,8 +258,14 @@ func (r *Reconciler) syncPolicies(ctx context.Context, providers map[string]bool
 	}
 	// Oldest first, so that when two policies target one route the first
 	// keeps it and the result does not flap.
+	// Within that, by rank (admitRank): the policies already serving keep
+	// their place in the table, so a seller who grows a live route takes
+	// only the room left, never another's (review 2026-12-20).
 	sort.Slice(list.Items, func(i, j int) bool {
 		a, b := &list.Items[i], &list.Items[j]
+		if ra, rb := admitRank(a), admitRank(b); ra != rb {
+			return ra < rb
+		}
 		if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
 			return a.CreationTimestamp.Before(&b.CreationTimestamp)
 		}
@@ -243,20 +274,40 @@ func (r *Reconciler) syncPolicies(ctx context.Context, providers map[string]bool
 
 	var accepted []renderedPolicy
 	var refused []*x402v1.PaymentPolicy // rejected: their routes answer 503
+	var rejected []rejectedPolicy       // their statuses, written after the table
 	claimed := map[string]string{}      // target route -> policy that owns it
+	budget := r.TableBytes
+	if budget <= 0 {
+		budget = DefaultTableBytes
+	}
+	used := 0
 	for i := range list.Items {
 		p := &list.Items[i]
 		rc, reason, err := r.acceptPolicy(ctx, p, providers, claimed)
 		if err != nil {
 			return err
 		}
-		if reason != nil {
-			if err := r.setPolicyConditions(ctx, p, *reason, metav1.Condition{
-				Type: x402v1.ConditionProgrammed, Status: metav1.ConditionFalse, Reason: "NotAccepted",
-				Message: "policy is not accepted: its HTTPRoute answers 503 until it is fixed or deleted",
-			}); err != nil {
-				return err
+		if reason == nil {
+			// In order while they fit (TableBytes): the policies already
+			// serving keep their place, and the one that does not fit is
+			// refused alone instead of freezing the table for every policy.
+			size := routeBytes(rc)
+			switch {
+			case size > MaxRouteBytes:
+				reason = &metav1.Condition{Type: x402v1.ConditionAccepted, Status: metav1.ConditionFalse, Reason: "TooLarge",
+					Message: fmt.Sprintf("this route takes %d bytes in the price table, over the %d allowed: shorten its discovery description, examples or schemas", size, MaxRouteBytes)}
+			case used+size > budget:
+				reason = &metav1.Condition{Type: x402v1.ConditionAccepted, Status: metav1.ConditionFalse, Reason: "TableFull",
+					Message: fmt.Sprintf("the price table is full (%d of %d bytes used): this route answers 503 until room is made", used, budget)}
 			}
+			if reason != nil {
+				delete(claimed, p.Namespace+"/"+p.Spec.TargetRef.Name)
+			} else {
+				used += size
+			}
+		}
+		if reason != nil {
+			rejected = append(rejected, rejectedPolicy{p, *reason})
 			// A route its owner meant to price is refused, never served
 			// free, unless another policy prices it.
 			if ref := p.Spec.TargetRef; reason.Reason != "Conflicted" && ref.Group == httpRouteGVK.Group && ref.Kind == httpRouteGVK.Kind {
@@ -288,6 +339,17 @@ func (r *Reconciler) syncPolicies(ctx context.Context, providers map[string]bool
 		return nil
 	}); err != nil {
 		return err
+	}
+
+	// From here on, one object's failure (a status conflict, a refused
+	// create) is collected and retried with the next reconcile; it never
+	// stops the others (review 2026-12-19).
+	var errs []error
+	for _, rj := range rejected {
+		errs = append(errs, r.setPolicyConditions(ctx, rj.policy, rj.reason, metav1.Condition{
+			Type: x402v1.ConditionProgrammed, Status: metav1.ConditionFalse, Reason: "NotAccepted",
+			Message: "policy is not accepted: its HTTPRoute answers 503 until it is fixed or deleted",
+		}))
 	}
 
 	// 2. Gateway wiring, then status. With NoRoutePolicies a route gets its
@@ -340,25 +402,57 @@ func (r *Reconciler) syncPolicies(ctx context.Context, providers map[string]bool
 				programmed.Message = "price table and gateway extension policy written: a listener of this route has no fail-closed EnvoyExtensionPolicy of its own"
 			}
 			if err := r.applyExtensionPolicy(ctx, a.policy); err != nil {
-				if !isGatewayMissing(err) {
-					return err
+				programmed.Status = metav1.ConditionFalse
+				if isGatewayMissing(err) {
+					programmed.Reason = "GatewayNotSupported"
+					programmed.Message = "could not create EnvoyExtensionPolicy: is Envoy Gateway installed? (" + err.Error() + ")"
+				} else {
+					programmed.Reason = "ExtensionPolicyFailed"
+					programmed.Message = "could not write the route's EnvoyExtensionPolicy, retrying: " + err.Error()
+					errs = append(errs, err)
 				}
-				programmed.Status, programmed.Reason = metav1.ConditionFalse, "GatewayNotSupported"
-				programmed.Message = "could not create EnvoyExtensionPolicy: is Envoy Gateway installed? (" + err.Error() + ")"
 			}
 		}
 		acceptedCond := metav1.Condition{Type: x402v1.ConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", Message: "policy is valid"}
-		if err := r.setPolicyConditions(ctx, a.policy, acceptedCond, programmed); err != nil {
-			return err
-		}
+		errs = append(errs, r.setPolicyConditions(ctx, a.policy, acceptedCond, programmed))
 	}
 	// A refused route keeps the filter attached, so the refusal is applied.
 	for _, p := range refusedWithPolicy {
 		if err := r.applyExtensionPolicy(ctx, p); err != nil && !isGatewayMissing(err) {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return r.pruneExtensionPolicies(ctx, withPolicy, refusedWithPolicy)
+	return errors.Join(append(errs, r.pruneExtensionPolicies(ctx, withPolicy, refusedWithPolicy))...)
+}
+
+type rejectedPolicy struct {
+	policy *x402v1.PaymentPolicy
+	reason metav1.Condition
+}
+
+// routeBytes is what one route takes in the price table, as the table is
+// written. 0 can only mean a route that cannot be marshalled, which
+// yaml.Marshal of the whole table then reports.
+// admitRank orders policies for the table's room: 0 serving and unchanged
+// since (Programmed at its generation), 1 serving but edited since (it gets
+// its own room back first), 2 the rest (new, waiting, or refused before).
+func admitRank(p *x402v1.PaymentPolicy) int {
+	c := meta.FindStatusCondition(p.Status.Conditions, x402v1.ConditionProgrammed)
+	switch {
+	case c == nil || c.Status != metav1.ConditionTrue:
+		return 2
+	case c.ObservedGeneration == p.Generation:
+		return 0
+	}
+	return 1
+}
+
+func routeBytes(rc pricing.RouteConfig) int {
+	b, err := yaml.Marshal([]pricing.RouteConfig{rc})
+	if err != nil {
+		return 0
+	}
+	return len(b)
 }
 
 // listenerCovered reports whether every listener the policy's HTTPRoute
@@ -677,7 +771,18 @@ func BazaarFor(d *x402v1.Discovery) (json.RawMessage, error) {
 	return json.Marshal(ext)
 }
 
-func extensionPolicyName(p *x402v1.PaymentPolicy) string { return "x402-" + p.Name }
+// extensionPolicyName is x402-<name>, a valid object name for every policy
+// name: one too long for the prefix is shortened and ends in a hash of the
+// whole name (review 2026-12-20: rejecting it left its route without the
+// filter where per-route policies are needed).
+func extensionPolicyName(p *x402v1.PaymentPolicy) string {
+	n := "x402-" + p.Name
+	if len(n) <= 253 {
+		return n
+	}
+	sum := sha256.Sum256([]byte(p.Name))
+	return strings.TrimRight(n[:244], ".-") + "-" + hex.EncodeToString(sum[:4])
+}
 
 // applyExtensionPolicy switches the ext_proc filter on for the policy's
 // HTTPRoute. The object is owned by the PaymentPolicy, so deleting the policy

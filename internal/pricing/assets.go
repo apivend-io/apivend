@@ -73,3 +73,19 @@ func mustAddress(s string) evm.Address {
 	}
 	return a
 }
+
+// WireTerms is how a price shows in a 402's accepts: the network's CAIP-2
+// name, the token contract and the amount in atomic units. Callers that
+// check a live 402 against what they configured use it rather than their
+// own copy of these constants.
+func WireTerms(network, symbol, price string) (caip2, asset, amount string, err error) {
+	a, err := lookupAsset(network, symbol)
+	if err != nil {
+		return "", "", "", err
+	}
+	v, err := toAtomic(price, a.decimals)
+	if err != nil {
+		return "", "", "", err
+	}
+	return a.caip2, a.contract.String(), v.String(), nil
+}

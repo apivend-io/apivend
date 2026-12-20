@@ -1,5 +1,58 @@
 # Changelog
 
+## v0.9.0
+
+This release comes from a load test and a security review of the
+controller's price table. The table is one ConfigMap that every filter
+replica reads, and Kubernetes refuses any object over 1 MiB. Before this
+release, once the routes outgrew it, every reconcile failed: new priced
+routes were refused (never served free), but no later change took effect,
+for any route.
+
+### Changed
+
+- **The price table has a budget.** The controller admits routes while
+  they fit in `-table-bytes` (default 900 KiB, leaving room under the
+  1 MiB limit for the refuse list). A route that does not fit is refused on
+  its own: its policy gets `Accepted=False` with reason `TableFull` (or
+  `TooLarge`, over 64 KiB for one route), and the route answers 503 until
+  room is made. It is never served free. It is admitted by itself once
+  room is made.
+- **Routes already serving keep their place.** Room goes first to
+  policies that are serving and unchanged, then to serving policies that
+  were edited, then to the rest, oldest first within each. A policy that
+  grows takes only the room left: if it no longer fits, it alone is
+  refused, and the routes already serving stay in the table.
+- **One object's failure no longer stops the others.** A status update
+  that conflicts, or an EnvoyExtensionPolicy the API server refuses, is
+  recorded and retried with the next reconcile. Before, it ended the
+  reconcile there, and later policies waited for it.
+
+### Fixed
+
+- **A policy whose name is too long for `x402-<name>`** (names of 249 to
+  253 characters) made every reconcile fail on its EnvoyExtensionPolicy, so
+  with per-route policies its route never got the payment filter. Such a
+  name now gets a shortened EnvoyExtensionPolicy name ending in a hash of
+  the full name. Shorter names keep `x402-<name>`, so nothing changes on
+  upgrade.
+
+### Added
+
+- **`-table-bytes`** on the controller: the price table's budget in bytes
+  (default 921600).
+- **`pricing.WireTerms`**: the CAIP-2 network, asset address and atomic
+  amount a price becomes on the wire. Use it to check what a route's `402`
+  should offer.
+
+### Upgrading
+
+Nothing to change. A table under the budget is written exactly as before.
+Watch for policies with reason `TableFull`: they mean the table is full,
+and their routes answer 503 until you make room or raise `-table-bytes`.
+Stay well under 1 MiB in total, because the refuse list is written beyond
+the budget.
+
 ## v0.8.0
 
 ### Changed

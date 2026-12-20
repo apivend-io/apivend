@@ -6,21 +6,26 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
-	"sigs.k8s.io/yaml"
 	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/yaml"
 
 	x402v1 "apivend.io/apivend/api/v1alpha1"
 	"apivend.io/apivend/internal/pricing"
@@ -589,5 +594,182 @@ func TestNoRoutePolicies(t *testing.T) {
 	w.reconcile()
 	if err := w.c.Get(context.Background(), types.NamespacedName{Namespace: systemNS, Name: "x402-filter-from-prod"}, grant); err == nil {
 		t.Fatal("ReferenceGrant kept with no route policy")
+	}
+}
+
+// The price table has a byte budget. Policies are admitted oldest first
+// while they fit: the one that does not is refused alone (TableFull, its
+// route answers 503), instead of the table becoming unwritable for every
+// policy (staging, 2026-12-19). Room made later admits it.
+func TestTableBudget(t *testing.T) {
+	objs := append(base(), httpRoute("prod", "b"), httpRoute("prod", "c"),
+		policy("prod", "a", "search", t0), policy("prod", "b", "b", t0.Add(time.Minute)), policy("prod", "c", "c", t0.Add(2*time.Minute)))
+	w := newWorld(t, objs...)
+	w.reconcile()
+	for _, n := range []string{"a", "b", "c"} {
+		w.accepted("prod", n, true, "Accepted")
+	}
+	var cm corev1.ConfigMap
+	if err := w.c.Get(context.Background(), types.NamespacedName{Namespace: systemNS, Name: "x402-routes"}, &cm); err != nil {
+		t.Fatal(err)
+	}
+	var cfg pricing.Config
+	if err := yaml.Unmarshal([]byte(cm.Data[RoutesKey]), &cfg); err != nil || len(cfg.Routes) != 3 {
+		t.Fatalf("table: %v %d", err, len(cfg.Routes))
+	}
+	size := routeBytes(cfg.Routes[0])
+
+	w.r.TableBytes = 2*size + size/2
+	w.reconcile()
+	w.accepted("prod", "a", true, "Accepted")
+	w.accepted("prod", "b", true, "Accepted")
+	w.accepted("prod", "c", false, "TableFull")
+	if p := w.condition("prod", "c", x402v1.ConditionProgrammed); p == nil || p.Status != metav1.ConditionFalse {
+		t.Fatalf("c Programmed: %+v", p)
+	}
+	table := w.table()
+	if !table.Refused("httproute/prod/c/rule/0/match/0") {
+		t.Fatal("the route that did not fit is not refused: it would be served free")
+	}
+	if table.Refused("httproute/prod/b/rule/0/match/0") || table.Match("h", "/", "httproute/prod/b/rule/0/match/0") == nil {
+		t.Fatal("a route that fits lost its price")
+	}
+
+	// The oldest policy goes: c fits now.
+	var a x402v1.PaymentPolicy
+	if err := w.c.Get(context.Background(), types.NamespacedName{Namespace: "prod", Name: "a"}, &a); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.c.Delete(context.Background(), &a); err != nil {
+		t.Fatal(err)
+	}
+	w.reconcile()
+	w.accepted("prod", "c", true, "Accepted")
+	if w.table().Refused("httproute/prod/c/rule/0/match/0") {
+		t.Fatal("still refused after room was made")
+	}
+}
+
+// A status write that fails (a conflict with the console's own update) is
+// retried by the next reconcile; it no longer stops the price table or the
+// other policies' statuses (review 2026-12-19).
+func TestStatusConflictBlocksNothing(t *testing.T) {
+	scheme := runtime.NewScheme()
+	clientgoscheme.AddToScheme(scheme)
+	x402v1.AddToScheme(scheme)
+	objs := append(base(), httpRoute("prod", "b"), policy("prod", "a", "search", t0), policy("prod", "b", "b", t0.Add(time.Minute)))
+	failing := true
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
+		WithStatusSubresource(&x402v1.PaymentPolicy{}, &x402v1.SettlementProvider{}).
+		WithInterceptorFuncs(interceptor.Funcs{SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, o client.Object, opts ...client.SubResourceUpdateOption) error {
+			if p, ok := o.(*x402v1.PaymentPolicy); ok && p.Name == "a" && failing {
+				return apierrors.NewConflict(schema.GroupResource{Group: "apivend.io", Resource: "paymentpolicies"}, "a", errors.New("the object has been modified"))
+			}
+			return cl.SubResource(sub).Update(ctx, o, opts...)
+		}}).Build()
+	w := &world{t: t, c: c, r: &Reconciler{Client: c, Namespace: systemNS, RoutesConfigMap: "x402-routes",
+		ProvidersSecret: "x402-providers", FilterService: "x402-filter", FilterPort: 9002}}
+	if _, err := w.r.Reconcile(context.Background(), syncRequest); err == nil {
+		t.Fatal("the failed status write was not reported (no retry)")
+	}
+	table := w.table()
+	for _, r := range []string{"search", "b"} {
+		if table.Match("h", "/", "httproute/prod/"+r+"/rule/0/match/0") == nil {
+			t.Fatalf("%s not priced after another policy's status conflict", r)
+		}
+	}
+	w.accepted("prod", "b", true, "Accepted")
+	failing = false
+	w.reconcile()
+	w.accepted("prod", "a", true, "Accepted")
+}
+
+// A policy whose EnvoyExtensionPolicy name (x402-<name>) would be invalid is
+// rejected alone; it used to fail every reconcile at that create.
+func TestPolicyNameTooLongForItsExtensionPolicy(t *testing.T) {
+	long := strings.Repeat("a", 250)
+	w := newWorld(t, append(base(), httpRoute("prod", "b"), policy("prod", long, "b", t0), policy("prod", "ok", "search", t0.Add(time.Minute)))...)
+	w.reconcile()
+	w.accepted("prod", long, true, "Accepted")
+	w.accepted("prod", "ok", true, "Accepted")
+	p := &x402v1.PaymentPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: long}}
+	n := extensionPolicyName(p)
+	if errs := validation.IsDNS1123Subdomain(n); len(errs) > 0 {
+		t.Fatalf("%s: %v", n, errs)
+	}
+	if w.extensionPolicy("prod", n) == nil {
+		t.Fatal("no EnvoyExtensionPolicy under its shortened name")
+	}
+	if w.table().Refused("httproute/prod/b/rule/0/match/0") {
+		t.Fatal("its route is refused")
+	}
+	// Shortened where a label ends, the name stays valid; a short name is
+	// unchanged.
+	for _, name := range []string{strings.Repeat("a", 238) + ".-b" + strings.Repeat("c", 20), strings.Repeat("ab.", 84)} {
+		if errs := validation.IsDNS1123Subdomain(extensionPolicyName(&x402v1.PaymentPolicy{ObjectMeta: metav1.ObjectMeta{Name: name}})); len(errs) > 0 {
+			t.Fatalf("%q: %v", name, errs)
+		}
+	}
+	if got := extensionPolicyName(&x402v1.PaymentPolicy{ObjectMeta: metav1.ObjectMeta{Name: "search"}}); got != "x402-search" {
+		t.Fatal(got)
+	}
+}
+
+// edit changes a policy's spec the way an apply does: a new generation.
+func (w *world) edit(ns, name string, f func(*x402v1.PaymentPolicy)) {
+	w.t.Helper()
+	var p x402v1.PaymentPolicy
+	if err := w.c.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: name}, &p); err != nil {
+		w.t.Fatal(err)
+	}
+	f(&p)
+	p.Generation++
+	if err := w.c.Update(context.Background(), &p); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// A seller who grows a live route takes only the room left: the policies
+// already serving keep their place, whatever their age (review 2026-12-20:
+// oldest first alone let an older policy that grew push newer ones out).
+func TestTableBudgetServingKeepTheirPlace(t *testing.T) {
+	w := newWorld(t, append(base(), httpRoute("prod", "b"), httpRoute("prod", "c"),
+		policy("prod", "a", "search", t0), policy("prod", "b", "b", t0.Add(time.Minute)))...)
+	w.reconcile()
+	size := routeBytes(RouteConfigFor(policy("prod", "a", "search", t0)))
+	w.r.TableBytes = 2*size + size/2
+	w.reconcile()
+	w.accepted("prod", "a", true, "Accepted")
+	w.accepted("prod", "b", true, "Accepted")
+
+	// a grows past the room left: a alone is refused, b keeps serving.
+	w.edit("prod", "a", func(p *x402v1.PaymentPolicy) { p.Spec.Description = strings.Repeat("x", size) })
+	w.reconcile()
+	w.accepted("prod", "a", false, "TableFull")
+	w.accepted("prod", "b", true, "Accepted")
+	if table := w.table(); table.Refused("httproute/prod/b/rule/0/match/0") || !table.Refused("httproute/prod/search/rule/0/match/0") {
+		t.Fatal("the grown route should be refused, not the one already serving")
+	}
+
+	// a shrinks back: it fits again. Then c, older than b, waits for room
+	// while b serves.
+	w.edit("prod", "a", func(p *x402v1.PaymentPolicy) { p.Spec.Description = "" })
+	w.reconcile()
+	w.accepted("prod", "a", true, "Accepted")
+	c := policy("prod", "c", "c", t0.Add(-time.Hour))
+	if err := w.c.Create(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	w.reconcile()
+	w.accepted("prod", "c", false, "TableFull")
+	w.accepted("prod", "b", true, "Accepted")
+
+	// An edit that does not grow b gets b its own room back before c.
+	w.edit("prod", "b", func(p *x402v1.PaymentPolicy) { p.Spec.Price.Amount = "0.02" })
+	w.reconcile()
+	w.accepted("prod", "b", true, "Accepted")
+	w.accepted("prod", "c", false, "TableFull")
+	if rt := w.table().Match("h", "/", "httproute/prod/b/rule/0/match/0"); rt == nil {
+		t.Fatal("b lost its price")
 	}
 }

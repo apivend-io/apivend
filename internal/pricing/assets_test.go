@@ -37,3 +37,19 @@ func TestDomainSeparatorsMatchChain(t *testing.T) {
 		}
 	}
 }
+
+func TestWireTerms(t *testing.T) {
+	n, a, amt, err := WireTerms("base", "usdc", "0.01")
+	if err != nil || n != "eip155:8453" || a != "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" || amt != "10000" {
+		t.Fatalf("base: %s %s %s %v", n, a, amt, err)
+	}
+	if n, _, amt, err := WireTerms("base-sepolia", "USDC", "2.5"); err != nil || n != "eip155:84532" || amt != "2500000" {
+		t.Fatalf("sepolia: %s %s %v", n, amt, err)
+	}
+	if _, _, _, err := WireTerms("base", "USDC", "0.0000001"); err == nil {
+		t.Fatal("more decimals than the token: accepted")
+	}
+	if _, _, _, err := WireTerms("solana", "USDC", "1"); err == nil {
+		t.Fatal("unknown network: accepted")
+	}
+}
